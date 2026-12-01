@@ -668,14 +668,7 @@ public sealed record DetachAudioCommand(
             vClip.TrackStart,
             vClip.Length);
 
-        // Note: audio clip references the same MediaAsset (video asset with audio stream) or detached audio stream.
-        // Invariant 6 allows Video asset's detached audio clip? Wait: let's check Invariant 6!
-        // Invariant 6 in TimelineInvariants checks asset.Kind -> track.Kind!
-        // Wait: if the detached audio clip uses a Video MediaAssetId on an Audio track, Invariant 6 must permit a Video asset on an Audio track (or DetachAudio uses an Audio asset)!
-        // Let's make sure DetachAudio creates or references cleanly — wait: 02-data-model.md says:
-        // "set MuteSourceAudio = true on it and create an audio clip on the first audio track at the same TrackStart, same SourceIn/Length, same gain."
-        // That means a Clip on an Audio track CAN reference a MediaKind.Video asset (its audio stream)!
-        // Let's update TimelineInvariants & AddClipCommand if needed: Video assets can live on Video tracks OR Audio tracks (for detached audio), while Image is Video-only and Audio is Audio-only!
+        // Detached audio clips live on an Audio track while referencing the parent Video asset's audio stream (permitted by invariant 6).
         var detachedAudio = new Clip(
             Id: NewAudioClipId,
             AssetId: vClip.AssetId,

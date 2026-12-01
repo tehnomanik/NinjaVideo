@@ -100,8 +100,8 @@ record TimelineDocument(
    (handles = unused media beyond the cut inside the assets, see 06);
    `duration ≤ min(left.Length, right.Length)` (image clips: infinite handles,
    invariant 1).
-6. Video clips only on video tracks; audio/image rules: audio→audio track,
-   image→video track.
+6. Video assets may be placed on video tracks, or on audio tracks when backing a
+   detached-audio clip (`DetachAudio`); audio→audio track only, image→video track only.
 7. Speed is always 1.0 in v1 → `SourceIn/Length/TrackStart` move together.
 
 ## Commands & undo/redo

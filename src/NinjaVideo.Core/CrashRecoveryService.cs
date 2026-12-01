@@ -9,7 +9,7 @@ public sealed record CrashRecoveryInfo(
 
 /// <summary>
 /// Writes crash logs and emergency snapshots on unhandled exceptions,
-/// and surfaces recovery state on the next startup.
+/// and surfaces recovery state (including unsaved scratch autosaves after hard kill) on startup.
 /// </summary>
 public sealed class CrashRecoveryService
 {
@@ -62,19 +62,40 @@ public sealed class CrashRecoveryService
 
     public CrashRecoveryInfo? CheckPendingRecovery()
     {
-        if (!File.Exists(MarkerPath))
-            return null;
+        if (File.Exists(MarkerPath))
+        {
+            try
+            {
+                string json = File.ReadAllText(MarkerPath);
+                var info = System.Text.Json.JsonSerializer.Deserialize<CrashRecoveryInfo>(
+                    json, ProjectSerializer.CommandJsonOptions);
+                if (info is not null) return info;
+            }
+            catch
+            {
+                // Fall through to unsaved scratch autosave check
+            }
+        }
 
-        try
+        if (Directory.Exists(_paths.LogsDir))
         {
-            string json = File.ReadAllText(MarkerPath);
-            return System.Text.Json.JsonSerializer.Deserialize<CrashRecoveryInfo>(
-                json, ProjectSerializer.CommandJsonOptions);
+            var latestScratch = Directory.GetFiles(_paths.LogsDir, $"{AutosaveManager.UnsavedScratchPrefix}*.nvp")
+                .Select(p => new FileInfo(p))
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .FirstOrDefault();
+
+            if (latestScratch is not null)
+            {
+                return new CrashRecoveryInfo(
+                    LogPath: string.Empty,
+                    RecoveryProjectPath: latestScratch.FullName,
+                    OriginalProjectPath: null,
+                    ExceptionSummary: "Previous session terminated unexpectedly",
+                    TimestampUtc: latestScratch.LastWriteTimeUtc);
+            }
         }
-        catch
-        {
-            return null;
-        }
+
+        return null;
     }
 
     public TimelineDocument? LoadRecoveryDocument(CrashRecoveryInfo info)
@@ -90,5 +111,12 @@ public sealed class CrashRecoveryService
     {
         try { if (File.Exists(MarkerPath)) File.Delete(MarkerPath); } catch { }
         try { if (File.Exists(EmergencyProjectPath)) File.Delete(EmergencyProjectPath); } catch { }
+        if (Directory.Exists(_paths.LogsDir))
+        {
+            foreach (string file in Directory.GetFiles(_paths.LogsDir, $"{AutosaveManager.UnsavedScratchPrefix}*.nvp"))
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
     }
 }

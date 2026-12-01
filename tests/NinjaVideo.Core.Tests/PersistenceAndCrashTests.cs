@@ -102,10 +102,157 @@ public class PersistenceAndCrashTests : IDisposable
         File.AppendAllText(projectPath + ".journal", "{\"kind\":\"cmd\",\"seq\":99,\"command\":{\"$type\":\"broken");
 
         using var reopened = new ProjectSession(paths);
-        var (replayed, _) = reopened.OpenProject(projectPath);
+        var result = reopened.OpenProject(projectPath);
 
-        Assert.Equal(1, replayed);
+        Assert.Equal(1, result.ReplayedCommands);
+        Assert.Null(result.Warning);
         Assert.Equal(expectedDoc, reopened.Document);
+    }
+
+    [Fact]
+    public void Undo_ThenCrash_ReopenDoesNotResurrectUndoneEdit()
+    {
+        string projectPath = Path.Combine(_tempRoot, "undo_crash.nvp");
+        var paths = new AppDataPaths(Path.Combine(_tempRoot, "undo_appdata"));
+        var fps = Rational.Fps30;
+
+        using (var session = new ProjectSession(paths))
+        {
+            var asset = new MediaAsset(
+                Guid.NewGuid(), MediaKind.Video, "/media/a.mp4", "111-222",
+                TimeCode.FromSeconds(30), fps, 1920, 1080, 0, "bt709");
+            session.Commands.Execute(new AddAssetCommand(asset));
+            session.SaveProject(projectPath);
+
+            var v1 = session.Document.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+            session.Commands.Execute(new AddClipCommand(new Clip(
+                Guid.NewGuid(), asset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(60, fps),
+                TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+            Assert.Single(session.Document.Clips);
+
+            session.Commands.Undo();
+            Assert.Empty(session.Document.Clips);
+        }
+
+        using var reopened = new ProjectSession(paths);
+        var result = reopened.OpenProject(projectPath);
+
+        Assert.Null(result.Warning);
+        Assert.Empty(reopened.Document.Clips);
+    }
+
+    [Fact]
+    public void UndoRedo_ThenCrash_ReopenAppliesOnceWithoutBricking()
+    {
+        string projectPath = Path.Combine(_tempRoot, "undoredo_crash.nvp");
+        var paths = new AppDataPaths(Path.Combine(_tempRoot, "undoredo_appdata"));
+        var trackId = Guid.NewGuid();
+        TimelineDocument expectedDoc;
+
+        using (var session = new ProjectSession(paths))
+        {
+            session.SaveProject(projectPath);
+
+            session.Commands.Execute(new AddTrackCommand(
+                new Track(trackId, TrackKind.Video, "V2", 1.0, false, false, 72)));
+            session.Commands.Undo();
+            session.Commands.Redo();
+            expectedDoc = session.Document;
+        }
+
+        using var reopened = new ProjectSession(paths);
+        var result = reopened.OpenProject(projectPath);
+
+        Assert.Null(result.Warning);
+        Assert.Equal(expectedDoc, reopened.Document);
+        Assert.Single(reopened.Document.Tracks.Where(t => t.Id == trackId));
+    }
+
+    [Fact]
+    public void PoisonedJournal_DegradesGracefullyToBaseDocument_AndRewritesJournal()
+    {
+        string projectPath = Path.Combine(_tempRoot, "poisoned.nvp");
+        var paths = new AppDataPaths(Path.Combine(_tempRoot, "poisoned_appdata"));
+        TimelineDocument baseDoc;
+
+        using (var session = new ProjectSession(paths))
+        {
+            session.SaveProject(projectPath);
+            baseDoc = session.Document;
+        }
+
+        // Inject a duplicate AddTrack that would throw on second Apply
+        var journal = new CommandJournal(projectPath + ".journal");
+        var dupTrack = new Track(Guid.NewGuid(), TrackKind.Video, "V2", 1.0, false, false, 72);
+        journal.AppendCommand(new AddTrackCommand(dupTrack));
+        journal.AppendCommand(new AddTrackCommand(dupTrack));
+
+        using var reopened = new ProjectSession(paths);
+        var result = reopened.OpenProject(projectPath);
+
+        Assert.NotNull(result.Warning);
+        Assert.Equal(0, result.ReplayedCommands);
+        Assert.Equal(baseDoc, reopened.Document);
+
+        // Next open must succeed cleanly with the reset journal
+        using var secondOpen = new ProjectSession(paths);
+        var secondResult = secondOpen.OpenProject(projectPath);
+        Assert.Null(secondResult.Warning);
+        Assert.Equal(baseDoc, secondOpen.Document);
+    }
+
+    [Fact]
+    public void NewerAutosave_BeatsOlderBackup_WhenPrimaryCorrupt()
+    {
+        string projectPath = Path.Combine(_tempRoot, "ordering.nvp");
+        var doc1 = BuildSampleProject();
+        var doc2 = doc1 with
+        {
+            Tracks = doc1.Tracks.Add(new Track(Guid.NewGuid(), TrackKind.Audio, "A3", 1.0, false, false, 56))
+        };
+
+        // Write older .bak, then newer .autosave-1.nvp, then corrupt primary
+        ProjectSerializer.SaveProject(projectPath, doc1);
+        ProjectSerializer.SaveProject(projectPath, doc2); // doc1 is now in .bak
+        File.SetLastWriteTimeUtc(projectPath + ".bak", DateTime.UtcNow.AddMinutes(-5));
+
+        string autosavePath = Path.Combine(_tempRoot, "ordering.autosave-1.nvp");
+        AtomicFile.WriteAllBytesAtomic(autosavePath, ProjectSerializer.SerializeToUtf8Bytes(doc2));
+        File.SetLastWriteTimeUtc(autosavePath, DateTime.UtcNow);
+
+        File.WriteAllText(projectPath, "{ corrupted");
+
+        var (loaded, _, loadedFrom) = ProjectSerializer.LoadProjectWithFallback(projectPath);
+        Assert.Equal(autosavePath, loadedFrom);
+        Assert.Equal(doc2, loaded);
+    }
+
+    [Fact]
+    public void UnsavedProject_ScratchAutosave_SurvivesForCrashRecovery()
+    {
+        var paths = new AppDataPaths(Path.Combine(_tempRoot, "unsaved_appdata"));
+        var stack = new CommandStack(TimelineDocument.CreateDefault());
+        TimelineDocument dirtyDoc;
+
+        using (var autosave = new AutosaveManager(stack, TimeSpan.FromMinutes(10), paths))
+        {
+            stack.Execute(new AddTrackCommand(new Track(Guid.NewGuid(), TrackKind.Video, "V2", 1.0, false, false, 72)));
+            dirtyDoc = stack.Document;
+            Assert.True(autosave.TryAutosaveNow(out string? scratchPath));
+            Assert.NotNull(scratchPath);
+            Assert.True(File.Exists(scratchPath));
+        }
+
+        // Simulate startup after hard kill (ClearUnsavedScratchAutosaves wasn't called)
+        var recovery = new CrashRecoveryService(paths);
+        var pending = recovery.CheckPendingRecovery();
+        Assert.NotNull(pending);
+
+        var restored = recovery.LoadRecoveryDocument(pending!);
+        Assert.Equal(dirtyDoc, restored);
+
+        recovery.ClearPendingRecovery();
+        Assert.Null(recovery.CheckPendingRecovery());
     }
 
     [Fact]
@@ -169,8 +316,8 @@ public class PersistenceAndCrashTests : IDisposable
 
             // Reopen after kill -9: must ALWAYS succeed and produce a valid document!
             using var verifySession = new ProjectSession(new AppDataPaths(appDataRoot));
-            var (_, loadedFrom) = verifySession.OpenProject(projectPath);
-            Assert.True(File.Exists(loadedFrom));
+            var result = verifySession.OpenProject(projectPath);
+            Assert.True(File.Exists(result.LoadedFrom));
             Assert.Empty(TimelineInvariants.Validate(verifySession.Document));
         }
     }

@@ -160,18 +160,28 @@ public static class ProjectSerializer
 
     public static (TimelineDocument Document, byte[] RawBytes, string LoadedFromPath) LoadProjectWithFallback(string projectPath)
     {
-        var candidates = new List<string> { projectPath, projectPath + ".bak" };
+        var candidates = new List<string> { projectPath };
+
+        var fallbacks = new List<FileInfo>();
+        string backupPath = projectPath + ".bak";
+        if (File.Exists(backupPath))
+        {
+            fallbacks.Add(new FileInfo(backupPath));
+        }
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(projectPath));
         string stem = Path.GetFileNameWithoutExtension(projectPath);
         if (dir is not null && Directory.Exists(dir))
         {
-            var autosaves = Directory.GetFiles(dir, $"{stem}.autosave-*.nvp")
-                .Select(p => new FileInfo(p))
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Select(f => f.FullName);
-            candidates.AddRange(autosaves);
+            foreach (string autosave in Directory.GetFiles(dir, $"{stem}.autosave-*.nvp"))
+            {
+                fallbacks.Add(new FileInfo(autosave));
+            }
         }
+
+        candidates.AddRange(fallbacks
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .Select(f => f.FullName));
 
         Exception? lastError = null;
         foreach (string candidate in candidates)

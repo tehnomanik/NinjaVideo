@@ -1,5 +1,10 @@
 namespace NinjaVideo.Core;
 
+public readonly record struct OpenProjectResult(
+    int ReplayedCommands,
+    string LoadedFrom,
+    string? Warning);
+
 /// <summary>
 /// Coordinates the active TimelineDocument, CommandStack, CommandJournal, and AutosaveManager.
 /// </summary>
@@ -16,7 +21,7 @@ public sealed class ProjectSession : IDisposable
     {
         _paths = paths ?? new AppDataPaths();
         _stack = new CommandStack(TimelineDocument.CreateDefault());
-        _autosave = new AutosaveManager(_stack, autosaveInterval);
+        _autosave = new AutosaveManager(_stack, autosaveInterval, _paths);
         _stack.Committed += OnCommandCommitted;
     }
 
@@ -35,12 +40,13 @@ public sealed class ProjectSession : IDisposable
         _projectPath = null;
         _isDirty = false;
         _autosave.ProjectPath = null;
+        _autosave.ClearUnsavedScratchAutosaves();
         _stack.Reset(TimelineDocument.CreateDefault(settings));
         _autosave.MarkClean(_stack.PublishedSnapshot.Version);
         StateChanged?.Invoke();
     }
 
-    public (int ReplayedCommands, string LoadedFrom) OpenProject(string projectPath)
+    public OpenProjectResult OpenProject(string projectPath)
     {
         string full = Path.GetFullPath(projectPath);
         var (doc, bytes, loadedFrom) = ProjectSerializer.LoadProjectWithFallback(full);
@@ -48,17 +54,18 @@ public sealed class ProjectSession : IDisposable
 
         string journalPath = full + ".journal";
         var journal = new CommandJournal(journalPath);
-        var (replayedDoc, replayedCount) = journal.ReplayIfMatches(doc, sha);
+        var replay = journal.ReplayIfMatches(doc, sha);
 
         _projectPath = full;
         _autosave.ProjectPath = full;
-        _stack.Reset(replayedDoc);
+        _autosave.ClearUnsavedScratchAutosaves();
+        _stack.Reset(replay.Document);
 
-        if (replayedCount > 0)
+        if (replay.ReplayedEntries > 0)
         {
             // Persist recovered state atomically and reset journal cleanly.
-            ProjectSerializer.SaveProject(full, replayedDoc, _paths);
-            byte[] savedBytes = ProjectSerializer.SerializeToUtf8Bytes(replayedDoc);
+            ProjectSerializer.SaveProject(full, replay.Document, _paths);
+            byte[] savedBytes = ProjectSerializer.SerializeToUtf8Bytes(replay.Document);
             journal.Reset(ProjectSerializer.ComputeSha256Hex(savedBytes));
         }
         else
@@ -70,7 +77,7 @@ public sealed class ProjectSession : IDisposable
         _isDirty = false;
         _autosave.MarkClean(_stack.PublishedSnapshot.Version);
         StateChanged?.Invoke();
-        return (replayedCount, loadedFrom);
+        return new OpenProjectResult(replay.ReplayedEntries, loadedFrom, replay.Warning);
     }
 
     public void SaveProject(string? newPath = null)
@@ -85,6 +92,7 @@ public sealed class ProjectSession : IDisposable
 
         _projectPath = target;
         _autosave.ProjectPath = target;
+        _autosave.ClearUnsavedScratchAutosaves();
         _autosave.MarkClean(snap.Version);
 
         _journal ??= new CommandJournal(target + ".journal");
@@ -100,21 +108,37 @@ public sealed class ProjectSession : IDisposable
         _autosave.ProjectPath = originalPath;
         _stack.Reset(recoveredDoc);
         _isDirty = true;
+
+        // Discard any stale journal on disk so it cannot replay against an older .nvp;
+        // a fresh anchored journal is created on the next SaveProject.
         if (!string.IsNullOrWhiteSpace(originalPath))
         {
-            _journal = new CommandJournal(originalPath + ".journal");
+            new CommandJournal(originalPath + ".journal").Truncate();
         }
+        _journal = null;
+
         StateChanged?.Invoke();
     }
 
-    private void OnCommandCommitted(TimelineSnapshot snapshot, ITimelineCommand? command)
+    private void OnCommandCommitted(TimelineSnapshot snapshot, CommandCommitKind kind, ITimelineCommand? command)
     {
         _isDirty = true;
-        if (command is not null && _journal is not null)
+        if (_journal is not null)
         {
             try
             {
-                _journal.Append(command);
+                switch (kind)
+                {
+                    case CommandCommitKind.Execute when command is not null:
+                        _journal.AppendCommand(command);
+                        break;
+                    case CommandCommitKind.Undo:
+                        _journal.AppendUndo();
+                        break;
+                    case CommandCommitKind.Redo:
+                        _journal.AppendRedo();
+                        break;
+                }
             }
             catch
             {
@@ -127,6 +151,7 @@ public sealed class ProjectSession : IDisposable
     public void Dispose()
     {
         _stack.Committed -= OnCommandCommitted;
+        _autosave.ClearUnsavedScratchAutosaves();
         _autosave.Dispose();
     }
 }

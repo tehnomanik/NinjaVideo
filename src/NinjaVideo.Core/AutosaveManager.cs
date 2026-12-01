@@ -1,26 +1,31 @@
 namespace NinjaVideo.Core;
 
 /// <summary>
-/// Periodic rotating autosave (project.autosave-1..5.nvp) reading lock-free from CommandStack.PublishedSnapshot.
+/// Periodic rotating autosave (project.autosave-1..5.nvp, or scratch unsaved.autosave-1..5.nvp)
+/// reading lock-free from CommandStack.PublishedSnapshot.
 /// </summary>
 public sealed class AutosaveManager : IDisposable
 {
     public const int MaxAutosaveSlots = 5;
+    public const string UnsavedScratchPrefix = "unsaved.autosave-";
     public static readonly TimeSpan DefaultInterval = TimeSpan.FromSeconds(30);
 
     private readonly CommandStack _stack;
+    private readonly AppDataPaths? _paths;
     private readonly PeriodicTimer _timer;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
+    private readonly object _autosaveLock = new();
 
     private string? _projectPath;
     private long _lastSavedSnapshotVersion;
     private int _nextSlot = 1;
     private bool _disposed;
 
-    public AutosaveManager(CommandStack stack, TimeSpan? interval = null)
+    public AutosaveManager(CommandStack stack, TimeSpan? interval = null, AppDataPaths? paths = null)
     {
         _stack = stack;
+        _paths = paths;
         _lastSavedSnapshotVersion = stack.PublishedSnapshot.Version;
         _timer = new PeriodicTimer(interval ?? DefaultInterval);
         _loopTask = Task.Run(RunLoopAsync);
@@ -44,7 +49,7 @@ public sealed class AutosaveManager : IDisposable
     {
         savedPath = null;
         string? projectPath = ProjectPath;
-        if (string.IsNullOrWhiteSpace(projectPath))
+        if (string.IsNullOrWhiteSpace(projectPath) && _paths is null)
             return false;
 
         var snap = _stack.PublishedSnapshot;
@@ -52,7 +57,16 @@ public sealed class AutosaveManager : IDisposable
         if (snap.Version <= lastVer)
             return false;
 
-        savedPath = WriteRotatingAutosave(projectPath, snap.Document);
+        if (!string.IsNullOrWhiteSpace(projectPath))
+        {
+            savedPath = WriteRotatingAutosave(projectPath, snap.Document);
+        }
+        else
+        {
+            _paths!.EnsureDirectoriesExist();
+            savedPath = WriteRotatingScratchAutosave(_paths.LogsDir, snap.Document);
+        }
+
         Interlocked.Exchange(ref _lastSavedSnapshotVersion, snap.Version);
         Autosaved?.Invoke(savedPath);
         return true;
@@ -64,13 +78,44 @@ public sealed class AutosaveManager : IDisposable
         string dir = Path.GetDirectoryName(full) ?? ".";
         string stem = Path.GetFileNameWithoutExtension(full);
 
-        int slot = _nextSlot;
-        _nextSlot = (_nextSlot % MaxAutosaveSlots) + 1;
+        lock (_autosaveLock)
+        {
+            int slot = _nextSlot;
+            _nextSlot = (_nextSlot % MaxAutosaveSlots) + 1;
 
-        string slotPath = Path.Combine(dir, $"{stem}.autosave-{slot}.nvp");
-        byte[] bytes = ProjectSerializer.SerializeToUtf8Bytes(doc);
-        AtomicFile.WriteAllBytesAtomic(slotPath, bytes);
-        return slotPath;
+            string slotPath = Path.Combine(dir, $"{stem}.autosave-{slot}.nvp");
+            byte[] bytes = ProjectSerializer.SerializeToUtf8Bytes(doc);
+            AtomicFile.WriteAllBytesAtomic(slotPath, bytes);
+            return slotPath;
+        }
+    }
+
+    private string WriteRotatingScratchAutosave(string logsDir, TimelineDocument doc)
+    {
+        lock (_autosaveLock)
+        {
+            int slot = _nextSlot;
+            _nextSlot = (_nextSlot % MaxAutosaveSlots) + 1;
+
+            string slotPath = Path.Combine(logsDir, $"{UnsavedScratchPrefix}{slot}.nvp");
+            byte[] bytes = ProjectSerializer.SerializeToUtf8Bytes(doc);
+            AtomicFile.WriteAllBytesAtomic(slotPath, bytes);
+            return slotPath;
+        }
+    }
+
+    public void ClearUnsavedScratchAutosaves()
+    {
+        if (_paths is null || !Directory.Exists(_paths.LogsDir))
+            return;
+
+        lock (_autosaveLock)
+        {
+            foreach (string file in Directory.GetFiles(_paths.LogsDir, $"{UnsavedScratchPrefix}*.nvp"))
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
     }
 
     private async Task RunLoopAsync()

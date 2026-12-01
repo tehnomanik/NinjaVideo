@@ -198,13 +198,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public void OpenFromPath(string path)
     {
-        var (replayed, loadedFrom) = _session.OpenProject(path);
+        var result = _session.OpenProject(path);
         Playhead = TimeCode.Zero;
-        StatusMessage = replayed > 0
-            ? $"Opened {Path.GetFileName(path)} (+{replayed} journaled edits)"
-            : $"Opened {Path.GetFileName(loadedFrom)}";
-        if (replayed > 0)
-            ShowToast($"Recovered {replayed} edit(s) from crash journal");
+        if (!string.IsNullOrWhiteSpace(result.Warning))
+        {
+            StatusMessage = $"Opened {Path.GetFileName(result.LoadedFrom)} (journal reset)";
+            ShowToast(result.Warning);
+        }
+        else if (result.ReplayedCommands > 0)
+        {
+            StatusMessage = $"Opened {Path.GetFileName(path)} (+{result.ReplayedCommands} journaled ops)";
+            ShowToast($"Recovered {result.ReplayedCommands} edit(s) from crash journal");
+        }
+        else
+        {
+            StatusMessage = $"Opened {Path.GetFileName(result.LoadedFrom)}";
+        }
     }
 
     [RelayCommand]

@@ -2,6 +2,13 @@ using System.Collections.Immutable;
 
 namespace NinjaVideo.Core;
 
+public enum CommandCommitKind
+{
+    Execute,
+    Undo,
+    Redo
+}
+
 /// <summary>
 /// Manages undo/redo history (up to 500 entries), drag transactions, and MVCC snapshot publishing.
 /// Must be mutated only on the UI thread; PublishedSnapshot may be read lock-free from any thread.
@@ -40,7 +47,7 @@ public sealed class CommandStack
     public string? UndoTitle => CanUndo ? _undo[^1].Title : null;
     public string? RedoTitle => CanRedo ? _redo[^1].Title : null;
 
-    public event Action<TimelineSnapshot, ITimelineCommand?>? Committed;
+    public event Action<TimelineSnapshot, CommandCommitKind, ITimelineCommand?>? Committed;
 
     public void Reset(TimelineDocument document, long version = 1)
     {
@@ -70,7 +77,7 @@ public sealed class CommandStack
         _redo.Clear();
         _document = next;
         var snap = Publish(_document);
-        Committed?.Invoke(snap, bound);
+        Committed?.Invoke(snap, CommandCommitKind.Execute, bound);
         return snap;
     }
 
@@ -107,7 +114,7 @@ public sealed class CommandStack
         PushUndo(committed);
         _redo.Clear();
         var snap = PublishedSnapshot;
-        Committed?.Invoke(snap, committed);
+        Committed?.Invoke(snap, CommandCommitKind.Execute, committed);
         return snap;
     }
 
@@ -138,7 +145,7 @@ public sealed class CommandStack
         _redo.Add(cmd);
 
         var snap = Publish(_document);
-        Committed?.Invoke(snap, null);
+        Committed?.Invoke(snap, CommandCommitKind.Undo, cmd);
         return snap;
     }
 
@@ -156,7 +163,7 @@ public sealed class CommandStack
         PushUndo(bound);
 
         var snap = Publish(_document);
-        Committed?.Invoke(snap, bound);
+        Committed?.Invoke(snap, CommandCommitKind.Redo, bound);
         return snap;
     }
 
