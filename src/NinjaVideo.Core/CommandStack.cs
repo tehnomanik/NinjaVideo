@@ -102,6 +102,26 @@ public sealed class CommandStack
         return snap;
     }
 
+    /// <summary>
+    /// Evaluates <paramref name="command"/> directly against the pre-transaction base document,
+    /// replacing pending transaction steps so live drags can move freely without cumulative drift
+    /// and still commit as a single undo entry.
+    /// </summary>
+    public TimelineSnapshot PreviewInTransaction(ITimelineCommand command)
+    {
+        if (!IsInTransaction)
+            throw new InvalidOperationException("No active transaction.");
+
+        var baseDoc = _txBaseDocument!;
+        var bound = command.Bind(baseDoc);
+        var next = bound.Apply(baseDoc);
+
+        _txCommands!.Clear();
+        _txCommands.Add(bound);
+        _document = next;
+        return Publish(_document);
+    }
+
     public void BeginTransaction(string title)
     {
         if (IsInTransaction)

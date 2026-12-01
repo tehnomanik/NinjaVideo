@@ -6,6 +6,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using NinjaVideo.App.Controls;
 using NinjaVideo.Audio;
 using NinjaVideo.Compositing;
 using NinjaVideo.Core;
@@ -23,19 +24,33 @@ public enum BinSortField
 
 public sealed partial class TrackHeaderViewModel : ObservableObject
 {
-    public TrackHeaderViewModel(Track track, Action<Track> onMuteToggle, Action<Track> onLockToggle)
+    public TrackHeaderViewModel(
+        Track track,
+        bool canRemove,
+        Action<Track> onMuteToggle,
+        Action<Track> onLockToggle,
+        Action<Track> onRemove)
     {
         Track = track;
+        CanRemove = canRemove;
+        _heightPx = track.HeightPx;
         _onMuteToggle = onMuteToggle;
         _onLockToggle = onLockToggle;
+        _onRemove = onRemove;
     }
 
     private readonly Action<Track> _onMuteToggle;
     private readonly Action<Track> _onLockToggle;
+    private readonly Action<Track> _onRemove;
 
     public Track Track { get; }
+    public Guid TrackId => Track.Id;
     public string Name => Track.Name;
-    public int HeightPx => Track.HeightPx;
+    public bool CanRemove { get; }
+
+    [ObservableProperty]
+    private int _heightPx;
+
     public bool IsMuted => Track.Muted;
     public bool IsLocked => Track.Locked;
     public string KindBadge => Track.Kind == TrackKind.Video ? "V" : "A";
@@ -45,6 +60,9 @@ public sealed partial class TrackHeaderViewModel : ObservableObject
 
     [RelayCommand]
     private void ToggleLock() => _onLockToggle(Track);
+
+    [RelayCommand]
+    private void Remove() => _onRemove(Track);
 }
 
 public sealed partial class MediaBinItemViewModel : ObservableObject
@@ -119,7 +137,7 @@ public sealed partial class MediaBinItemViewModel : ObservableObject
     private Bitmap? _thumbnail;
 }
 
-public sealed partial class MainWindowViewModel : ObservableObject
+public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEditHost
 {
     private readonly ProjectSession _session;
     private readonly CrashRecoveryService _crashRecovery;
@@ -139,6 +157,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private TimelineDocument _document;
 
     [ObservableProperty]
+    private Guid? _selectedClipId;
+
+    [ObservableProperty]
     private TimeCode _playhead = TimeCode.Zero;
 
     [ObservableProperty]
@@ -146,6 +167,12 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     [ObservableProperty]
     private double _scrollOffsetSeconds;
+
+    [ObservableProperty]
+    private double _timelineVerticalOffset;
+
+    [ObservableProperty]
+    private double _timelineViewportHeight = 220.0;
 
     [ObservableProperty]
     private bool _isRippleMode;
@@ -184,6 +211,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private string _recoverySummary = string.Empty;
 
     [ObservableProperty]
+    private bool _hasUnsavedClosePrompt;
+
+    [ObservableProperty]
     private bool _hasMissingAssets;
 
     [ObservableProperty]
@@ -211,6 +241,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public ObservableCollection<TrackHeaderViewModel> TrackHeaders { get; } = new();
     public ObservableCollection<MediaBinItemViewModel> MediaBinItems { get; } = new();
+    public TimelineMediaCache TimelineMediaCache { get; }
+    public ITimelineEditHost TimelineEditHost => this;
 
     public IReadOnlyList<BinSortField> SortFields { get; } = [BinSortField.Name, BinSortField.Duration, BinSortField.Kind];
 
@@ -226,6 +258,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _mediaService = mediaService;
         _pendingRecovery = pendingRecovery;
         _document = session.Document;
+        TimelineMediaCache = new TimelineMediaCache(_mediaService.CachePaths);
 
         if (pendingRecovery is not null)
         {
@@ -237,8 +270,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _mediaService.Notification += msg => Dispatcher.UIThread.Post(() => ShowToast(msg));
         _mediaService.PendingImportsChanged += () => Dispatcher.UIThread.Post(RefreshMediaBin);
         _mediaService.DecoderGenerationBumped += (_, _) => _playback?.NotifySnapshotChanged();
-        _mediaService.JobFarm.JobCompleted += _ => Dispatcher.UIThread.Post(() =>
+        _mediaService.JobFarm.JobCompleted += job => Dispatcher.UIThread.Post(() =>
         {
+            var asset = Document.Assets.FirstOrDefault(a => a.Id == job.AssetId);
+            if (asset is not null)
+                TimelineMediaCache.InvalidateAsset(asset.Fingerprint);
             RefreshMediaBin();
             RefreshCacheUsageAsync();
         });
@@ -247,6 +283,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             AttachPlayback(playback);
 
         _session.StateChanged += OnSessionStateChanged;
+        _session.PreviewUpdated += OnSessionPreviewUpdated;
         _session.Autosave.Autosaved += _ =>
             Dispatcher.UIThread.Post(() => StatusMessage = $"Autosaved ({DateTime.Now:HH:mm:ss})");
 
@@ -325,15 +362,256 @@ public sealed partial class MainWindowViewModel : ObservableObject
     partial void OnBinSearchTextChanged(string value) => RefreshMediaBin();
     partial void OnSelectedSortFieldChanged(BinSortField value) => RefreshMediaBin();
 
+    private bool _updatingInspectorFromDocument;
+    private bool _gainDragActive;
+    private Guid? _resizingTrackId;
+
+    partial void OnSelectedClipIdChanged(Guid? value)
+    {
+        NotifyInspectorChanged();
+    }
+
     private void OnSessionStateChanged()
     {
         Document = _session.Document;
+        if (SelectedClipId.HasValue && !Document.Clips.Any(c => c.Id == SelectedClipId.Value))
+        {
+            SelectedClipId = null;
+        }
         _playback?.NotifySnapshotChanged();
         RebuildTrackHeaders();
         RefreshMediaBin();
         NotifyCalculatedProperties();
+        NotifyInspectorChanged();
         OnPropertyChanged(nameof(HasTimelineClips));
     }
+
+    private void OnSessionPreviewUpdated()
+    {
+        Document = _session.Document;
+        _playback?.NotifySnapshotChanged();
+        NotifyCalculatedProperties();
+        NotifyInspectorChanged();
+    }
+
+    public Clip? SelectedClip => SelectedClipId.HasValue
+        ? Document.Clips.FirstOrDefault(c => c.Id == SelectedClipId.Value)
+        : null;
+
+    public bool HasSelectedClip => SelectedClip is not null;
+    public bool IsProjectInspectorVisible => !HasSelectedClip;
+
+    public string SelectedClipName
+    {
+        get
+        {
+            var clip = SelectedClip;
+            if (clip is null) return string.Empty;
+            var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+            return asset is not null ? Path.GetFileName(asset.OriginalPath) : "Clip";
+        }
+    }
+
+    public string SelectedClipTrackName
+    {
+        get
+        {
+            var clip = SelectedClip;
+            if (clip is null) return string.Empty;
+            var track = Document.Tracks.FirstOrDefault(t => t.Id == clip.TrackId);
+            var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+            string kind = asset?.Kind.ToString() ?? "Media";
+            return track is not null ? $"{track.Name} • {kind}" : kind;
+        }
+    }
+
+    public string SelectedClipSourceInText => SelectedClip is { } c
+        ? $"{c.SourceIn.ToTimecodeString(Document.Settings.Fps)} ({c.SourceIn.TotalFrames(Document.Settings.Fps)} f)"
+        : string.Empty;
+
+    public string SelectedClipSourceOutText => SelectedClip is { } c
+        ? $"{(c.SourceIn + c.Length).ToTimecodeString(Document.Settings.Fps)} ({(c.SourceIn + c.Length).TotalFrames(Document.Settings.Fps)} f)"
+        : string.Empty;
+
+    public string SelectedClipTrackStartText => SelectedClip is { } c
+        ? c.TrackStart.ToTimecodeString(Document.Settings.Fps)
+        : string.Empty;
+
+    public string SelectedClipDurationText => SelectedClip is { } c
+        ? $"{c.Length.ToTimecodeString(Document.Settings.Fps)} ({c.Length.TotalFrames(Document.Settings.Fps)} f)"
+        : string.Empty;
+
+    public string SelectedClipAdjacentTransitionText
+    {
+        get
+        {
+            var clip = SelectedClip;
+            if (clip is null) return "None";
+            var tr = Document.Transitions.FirstOrDefault(t => t.LeftClipId == clip.Id || t.RightClipId == clip.Id);
+            if (tr is null) return "None";
+            return $"{tr.Type} ({tr.Duration.TotalFrames(Document.Settings.Fps)} f)";
+        }
+    }
+
+    public double SelectedClipGain
+    {
+        get => SelectedClip?.Gain ?? 1.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clamped = Math.Clamp(value, 0.0, 1.5);
+            if (Math.Abs(clamped - clip.Gain) < 0.001) return;
+
+            var cmd = new SetClipPropsCommand(clip.Id, clamped, clip.FadeIn, clip.FadeOut, clip.MuteSourceAudio);
+            if (_gainDragActive && _session.Commands.IsInTransaction)
+                _session.PreviewInTransaction(cmd);
+            else
+                _session.Commands.Execute(cmd);
+        }
+    }
+
+    public decimal? SelectedClipFadeInFrames
+    {
+        get => SelectedClip is { } c ? c.FadeIn.TotalFrames(Document.Settings.Fps) : 0m;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip || value is null) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            long frames = Math.Max(0, (long)Math.Round(value.Value));
+            var fadeIn = TimeCode.FromFrames(frames, Document.Settings.Fps);
+            if (fadeIn == clip.FadeIn) return;
+            _session.Commands.Execute(new SetClipPropsCommand(clip.Id, clip.Gain, fadeIn, clip.FadeOut, clip.MuteSourceAudio));
+        }
+    }
+
+    public decimal? SelectedClipFadeOutFrames
+    {
+        get => SelectedClip is { } c ? c.FadeOut.TotalFrames(Document.Settings.Fps) : 0m;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip || value is null) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            long frames = Math.Max(0, (long)Math.Round(value.Value));
+            var fadeOut = TimeCode.FromFrames(frames, Document.Settings.Fps);
+            if (fadeOut == clip.FadeOut) return;
+            _session.Commands.Execute(new SetClipPropsCommand(clip.Id, clip.Gain, clip.FadeIn, fadeOut, clip.MuteSourceAudio));
+        }
+    }
+
+    public bool SelectedClipMuteSourceAudio
+    {
+        get => SelectedClip?.MuteSourceAudio ?? false;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            if (value == clip.MuteSourceAudio) return;
+            _session.Commands.Execute(new SetClipPropsCommand(clip.Id, clip.Gain, clip.FadeIn, clip.FadeOut, value));
+        }
+    }
+
+    public bool CanDetachSelectedClipAudio
+    {
+        get
+        {
+            if (SelectedClip is not { } clip) return false;
+            if (clip.MuteSourceAudio || IsTrackLocked(clip.TrackId)) return false;
+            var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+            var track = Document.Tracks.FirstOrDefault(t => t.Id == clip.TrackId);
+            return asset is not null && asset.Kind == MediaKind.Video && asset.HasAudio &&
+                   track?.Kind == TrackKind.Video &&
+                   Document.Tracks.Any(t => t.Kind == TrackKind.Audio);
+        }
+    }
+
+    private void NotifyInspectorChanged()
+    {
+        _updatingInspectorFromDocument = true;
+        try
+        {
+            OnPropertyChanged(nameof(SelectedClip));
+            OnPropertyChanged(nameof(HasSelectedClip));
+            OnPropertyChanged(nameof(IsProjectInspectorVisible));
+            OnPropertyChanged(nameof(SelectedClipName));
+            OnPropertyChanged(nameof(SelectedClipTrackName));
+            OnPropertyChanged(nameof(SelectedClipSourceInText));
+            OnPropertyChanged(nameof(SelectedClipSourceOutText));
+            OnPropertyChanged(nameof(SelectedClipTrackStartText));
+            OnPropertyChanged(nameof(SelectedClipDurationText));
+            OnPropertyChanged(nameof(SelectedClipAdjacentTransitionText));
+            OnPropertyChanged(nameof(SelectedClipGain));
+            OnPropertyChanged(nameof(SelectedClipFadeInFrames));
+            OnPropertyChanged(nameof(SelectedClipFadeOutFrames));
+            OnPropertyChanged(nameof(SelectedClipMuteSourceAudio));
+            OnPropertyChanged(nameof(CanDetachSelectedClipAudio));
+        }
+        finally
+        {
+            _updatingInspectorFromDocument = false;
+        }
+    }
+
+    public void BeginClipGainDrag()
+    {
+        if (SelectedClip is not { } clip || IsTrackLocked(clip.TrackId)) return;
+        if (_session.Commands.IsInTransaction) return;
+        _gainDragActive = true;
+        _session.BeginTransaction("Adjust clip gain");
+    }
+
+    public void CommitClipGainDrag()
+    {
+        if (!_gainDragActive) return;
+        _gainDragActive = false;
+        if (_session.Commands.IsInTransaction)
+            _session.CommitTransaction();
+    }
+
+    public void BeginTrackResize(Guid trackId)
+    {
+        if (_session.Commands.IsInTransaction) return;
+        _resizingTrackId = trackId;
+        _session.BeginTransaction("Resize track");
+    }
+
+    public void PreviewTrackHeight(Guid trackId, int heightPx)
+    {
+        if (_resizingTrackId != trackId || !_session.Commands.IsInTransaction) return;
+        var track = Document.Tracks.FirstOrDefault(t => t.Id == trackId);
+        if (track is null) return;
+        int clamped = Math.Clamp(heightPx, 40, 180);
+        _session.PreviewInTransaction(new SetTrackPropsCommand(track.Id, track.Gain, track.Muted, track.Locked, clamped));
+        var header = TrackHeaders.FirstOrDefault(h => h.TrackId == trackId);
+        if (header is not null)
+            header.HeightPx = clamped;
+    }
+
+    public void CommitTrackResize()
+    {
+        if (_resizingTrackId is null) return;
+        _resizingTrackId = null;
+        if (_session.Commands.IsInTransaction)
+            _session.CommitTransaction();
+    }
+
+    // ITimelineEditHost implementation
+    void ITimelineEditHost.BeginTransaction(string title) => _session.BeginTransaction(title);
+    void ITimelineEditHost.PreviewMoveClip(Guid clipId, Guid targetTrackId, TimeCode newTrackStart, bool ripple) =>
+        _session.PreviewInTransaction(new MoveClipCommand(clipId, targetTrackId, newTrackStart, ripple));
+    void ITimelineEditHost.PreviewTrimClip(Guid clipId, bool trimLeftEdge, TimeCode delta, bool ripple) =>
+        _session.PreviewInTransaction(new TrimClipCommand(clipId, trimLeftEdge, delta, ripple));
+    void ITimelineEditHost.PreviewSetClipFades(Guid clipId, TimeCode fadeIn, TimeCode fadeOut)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null) return;
+        _session.PreviewInTransaction(new SetClipPropsCommand(clipId, clip.Gain, fadeIn, fadeOut, clip.MuteSourceAudio));
+    }
+    void ITimelineEditHost.CommitTransaction() => _session.CommitTransaction();
+    void ITimelineEditHost.CancelTransaction() => _session.CancelTransaction();
+
+    private bool IsTrackLocked(Guid trackId) =>
+        Document.Tracks.FirstOrDefault(t => t.Id == trackId)?.Locked ?? false;
 
     private void NotifyCalculatedProperties()
     {
@@ -352,16 +630,48 @@ public sealed partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(IsBinEmpty));
     }
 
+    public double MaxTimelineVerticalOffset
+    {
+        get
+        {
+            double totalH = 0;
+            foreach (var t in Document.Tracks)
+                totalH += t.HeightPx;
+            return Math.Max(0.0, totalH - Math.Max(0.0, TimelineViewportHeight - TimelineControl.RulerHeight));
+        }
+    }
+
+    public bool CanScrollTracksVertically => MaxTimelineVerticalOffset > 0.5;
+
+    partial void OnTimelineViewportHeightChanged(double value)
+    {
+        if (TimelineVerticalOffset > MaxTimelineVerticalOffset)
+            TimelineVerticalOffset = MaxTimelineVerticalOffset;
+        OnPropertyChanged(nameof(MaxTimelineVerticalOffset));
+        OnPropertyChanged(nameof(CanScrollTracksVertically));
+    }
+
     private void RebuildTrackHeaders()
     {
         TrackHeaders.Clear();
+        int videoCount = Document.Tracks.Count(t => t.Kind == TrackKind.Video);
+        int audioCount = Document.Tracks.Count(t => t.Kind == TrackKind.Audio);
+
         foreach (var track in Document.Tracks)
         {
+            bool canRemove = track.Kind == TrackKind.Video ? videoCount > 1 : audioCount > 1;
             TrackHeaders.Add(new TrackHeaderViewModel(
                 track,
+                canRemove,
                 t => _session.Commands.Execute(new SetTrackPropsCommand(t.Id, t.Gain, !t.Muted, t.Locked, t.HeightPx)),
-                t => _session.Commands.Execute(new SetTrackPropsCommand(t.Id, t.Gain, t.Muted, !t.Locked, t.HeightPx))));
+                t => _session.Commands.Execute(new SetTrackPropsCommand(t.Id, t.Gain, t.Muted, !t.Locked, t.HeightPx)),
+                RemoveTrack));
         }
+
+        if (TimelineVerticalOffset > MaxTimelineVerticalOffset)
+            TimelineVerticalOffset = MaxTimelineVerticalOffset;
+        OnPropertyChanged(nameof(MaxTimelineVerticalOffset));
+        OnPropertyChanged(nameof(CanScrollTracksVertically));
     }
 
     private void RefreshMediaBin()
@@ -569,6 +879,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public void SaveCurrent()
     {
         _session.SaveProject();
+        HasUnsavedClosePrompt = false;
         string name = Path.GetFileName(_session.ProjectPath ?? "project.nvp");
         StatusMessage = $"Saved {name}";
         ShowToast($"Saved {name}");
@@ -577,15 +888,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public void SaveToPath(string path)
     {
         _session.SaveProject(path);
-        StatusMessage = $"Saved {Path.GetFileName(path)}";
-        ShowToast($"Saved {Path.GetFileName(path)}");
+        HasUnsavedClosePrompt = false;
+        string name = Path.GetFileName(path);
+        StatusMessage = $"Saved {name}";
+        ShowToast($"Saved {name}");
     }
 
     public bool HasSavedPath => !string.IsNullOrWhiteSpace(_session.ProjectPath);
+    public bool IsDirty => _session.IsDirty;
+
+    [RelayCommand]
+    private void DismissUnsavedClosePrompt() => HasUnsavedClosePrompt = false;
 
     public void OpenFromPath(string path)
     {
         var result = _session.OpenProject(path);
+        HasUnsavedClosePrompt = false;
         Playhead = TimeCode.Zero;
 
         _mediaService.RefreshAndQueueMissingCaches(_session);
@@ -649,7 +967,10 @@ public sealed partial class MainWindowViewModel : ObservableObject
             ShowToast("v1 UI supports up to 4 video tracks");
             return;
         }
-        var track = new Track(Guid.NewGuid(), TrackKind.Video, $"V{count + 1}", 1.0, false, false, 72);
+        int num = 1;
+        while (Document.Tracks.Any(t => t.Kind == TrackKind.Video && t.Name.Equals($"V{num}", StringComparison.OrdinalIgnoreCase)))
+            num++;
+        var track = new Track(Guid.NewGuid(), TrackKind.Video, $"V{num}", 1.0, false, false, 72);
         _session.Commands.Execute(new AddTrackCommand(track));
     }
 
@@ -662,8 +983,22 @@ public sealed partial class MainWindowViewModel : ObservableObject
             ShowToast("v1 UI supports up to 4 audio tracks");
             return;
         }
-        var track = new Track(Guid.NewGuid(), TrackKind.Audio, $"A{count + 1}", 1.0, false, false, 56);
+        int num = 1;
+        while (Document.Tracks.Any(t => t.Kind == TrackKind.Audio && t.Name.Equals($"A{num}", StringComparison.OrdinalIgnoreCase)))
+            num++;
+        var track = new Track(Guid.NewGuid(), TrackKind.Audio, $"A{num}", 1.0, false, false, 56);
         _session.Commands.Execute(new AddTrackCommand(track));
+    }
+
+    private void RemoveTrack(Track track)
+    {
+        if (Document.Tracks.Count(t => t.Kind == track.Kind) <= 1)
+        {
+            ShowToast($"At least one {track.Kind.ToString().ToLowerInvariant()} track is required");
+            return;
+        }
+        _session.Commands.Execute(new RemoveTrackCommand(track.Id));
+        StatusMessage = $"Removed track {track.Name}";
     }
 
     [RelayCommand]
@@ -692,6 +1027,182 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     [RelayCommand]
     private void ToggleInspector() => IsInspectorVisible = !IsInspectorVisible;
+
+    [RelayCommand]
+    private void SplitAtPlayhead()
+    {
+        if (_session.Commands.IsInTransaction) return;
+        var fps = Document.Settings.Fps;
+        var splitTime = Playhead.QuantizeToFrameGrid(fps);
+
+        List<Clip> targets = new();
+        if (SelectedClip is { } sel && !IsTrackLocked(sel.TrackId) &&
+            splitTime > sel.TrackStart && splitTime < sel.TrackEnd)
+        {
+            targets.Add(sel);
+        }
+        else
+        {
+            foreach (var c in Document.Clips)
+            {
+                if (!IsTrackLocked(c.TrackId) && splitTime > c.TrackStart && splitTime < c.TrackEnd)
+                    targets.Add(c);
+            }
+        }
+
+        if (targets.Count == 0)
+        {
+            ShowToast("Place playhead inside an unlocked clip to split");
+            return;
+        }
+
+        if (targets.Count == 1)
+        {
+            var rightId = Guid.NewGuid();
+            _session.Commands.Execute(new SplitClipCommand(targets[0].Id, splitTime, rightId));
+            SelectedClipId = rightId;
+            StatusMessage = "Split clip";
+            return;
+        }
+
+        _session.BeginTransaction("Split at playhead");
+        try
+        {
+            Guid? lastRight = null;
+            foreach (var c in targets)
+            {
+                var rightId = Guid.NewGuid();
+                _session.Commands.Execute(new SplitClipCommand(c.Id, splitTime, rightId));
+                lastRight = rightId;
+            }
+            _session.CommitTransaction();
+            if (SelectedClipId.HasValue && lastRight.HasValue)
+                SelectedClipId = lastRight;
+            StatusMessage = $"Split {targets.Count} clips";
+        }
+        catch
+        {
+            _session.CancelTransaction();
+            throw;
+        }
+    }
+
+    public bool CanSplitClip(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return false;
+        var splitTime = Playhead.QuantizeToFrameGrid(Document.Settings.Fps);
+        return splitTime > clip.TrackStart && splitTime < clip.TrackEnd;
+    }
+
+    public void SplitClipById(Guid clipId)
+    {
+        if (!CanSplitClip(clipId) || _session.Commands.IsInTransaction) return;
+        var splitTime = Playhead.QuantizeToFrameGrid(Document.Settings.Fps);
+        var rightId = Guid.NewGuid();
+        _session.Commands.Execute(new SplitClipCommand(clipId, splitTime, rightId));
+        SelectedClipId = rightId;
+        StatusMessage = "Split clip";
+    }
+
+    [RelayCommand]
+    private void DeleteSelectedClip() => DeleteSelectedWithShift(shiftHeld: false);
+
+    [RelayCommand]
+    private void RippleDeleteSelectedClip()
+    {
+        if (SelectedClip is { } clip)
+            DeleteClipById(clip.Id, ripple: true);
+    }
+
+    public void DeleteSelectedWithShift(bool shiftHeld)
+    {
+        if (SelectedClip is not { } clip) return;
+        DeleteClipById(clip.Id, IsRippleMode ^ shiftHeld);
+    }
+
+    public void DeleteClipById(Guid clipId, bool ripple)
+    {
+        if (_session.Commands.IsInTransaction) return;
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null) return;
+        if (IsTrackLocked(clip.TrackId))
+        {
+            ShowToast("Track is locked");
+            return;
+        }
+
+        _session.Commands.Execute(new DeleteClipCommand(clipId, ripple));
+        if (SelectedClipId == clipId)
+            SelectedClipId = null;
+        StatusMessage = ripple ? "Ripple deleted clip" : "Deleted clip";
+    }
+
+    [RelayCommand]
+    private void DetachAudioForSelected()
+    {
+        if (SelectedClip is { } clip)
+            DetachAudioForClip(clip.Id);
+    }
+
+    public bool CanDetachAudio(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || clip.MuteSourceAudio || IsTrackLocked(clip.TrackId)) return false;
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+        var track = Document.Tracks.FirstOrDefault(t => t.Id == clip.TrackId);
+        return asset is not null && asset.Kind == MediaKind.Video && asset.HasAudio &&
+               track?.Kind == TrackKind.Video &&
+               Document.Tracks.Any(t => t.Kind == TrackKind.Audio);
+    }
+
+    public void DetachAudioForClip(Guid clipId)
+    {
+        if (!CanDetachAudio(clipId) || _session.Commands.IsInTransaction) return;
+        var audioTrack = Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio && !t.Locked)
+            ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio);
+        if (audioTrack is null) return;
+
+        var newAudioClipId = Guid.NewGuid();
+        _session.Commands.Execute(new DetachAudioCommand(clipId, newAudioClipId, audioTrack.Id));
+        StatusMessage = $"Detached audio to {audioTrack.Name}";
+    }
+
+    [RelayCommand]
+    private void MuteSelectedTrack()
+    {
+        var track = SelectedClip is { } clip
+            ? Document.Tracks.FirstOrDefault(t => t.Id == clip.TrackId)
+            : Document.Tracks.FirstOrDefault();
+        if (track is null) return;
+
+        _session.Commands.Execute(new SetTrackPropsCommand(track.Id, track.Gain, !track.Muted, track.Locked, track.HeightPx));
+        StatusMessage = track.Muted ? $"Unmuted {track.Name}" : $"Muted {track.Name}";
+    }
+
+    public void SelectClipForProperties(Guid clipId)
+    {
+        SelectedClipId = clipId;
+        IsInspectorVisible = true;
+    }
+
+    public bool HasAdjacentTransitionCut(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null) return false;
+        return Document.Clips.Any(c => c.TrackId == clip.TrackId && c.Id != clip.Id &&
+            (c.TrackStart == clip.TrackEnd || c.TrackEnd == clip.TrackStart));
+    }
+
+    public void CancelUiTransactionIfActive()
+    {
+        if (_gainDragActive || _resizingTrackId is not null)
+        {
+            _gainDragActive = false;
+            _resizingTrackId = null;
+            _session.CancelTransaction();
+        }
+    }
 
     [RelayCommand]
     private void TogglePlayPause()

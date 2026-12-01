@@ -33,6 +33,24 @@ public sealed class ProjectSession : IDisposable
     public AutosaveManager Autosave => _autosave;
 
     public event Action? StateChanged;
+    public event Action? PreviewUpdated;
+
+    public void BeginTransaction(string title) => _stack.BeginTransaction(title);
+
+    public void PreviewInTransaction(ITimelineCommand command)
+    {
+        _stack.PreviewInTransaction(command);
+        PreviewUpdated?.Invoke();
+    }
+
+    public void CommitTransaction() => _stack.CommitTransaction();
+
+    public void CancelTransaction()
+    {
+        if (!_stack.IsInTransaction) return;
+        _stack.CancelTransaction();
+        PreviewUpdated?.Invoke();
+    }
 
     public void NewProject(ProjectSettings? settings = null)
     {

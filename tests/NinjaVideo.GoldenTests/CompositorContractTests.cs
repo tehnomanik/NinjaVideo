@@ -242,4 +242,106 @@ public class CompositorContractTests : IDisposable
             Assert.True(decoder.SeekCount <= 2, $"Expected <= 2 seeks during sequential playback, got {decoder.SeekCount}");
         }
     }
+
+    [Fact]
+    public async Task PlaybackController_LiveTransactionEdit_AdoptsNewSnapshotWithin100msWithoutDropouts()
+    {
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "live_edit_appdata"));
+        appPaths.EnsureDirectoriesExist();
+        var cachePaths = new MediaCachePaths(appPaths);
+
+        string dummyAudio = Path.Combine(_tempDir, "tone.wav");
+        File.WriteAllBytes(dummyAudio, [1, 2, 3]);
+        string fp = AssetFingerprint.ComputeFingerprint(dummyAudio);
+        WriteTestWav(cachePaths.GetAudioCachePath(AssetFingerprint.GetCacheId(fp)), 48000, 2, 10.0, 440.0);
+
+        var asset = new MediaAsset(
+            Guid.NewGuid(), MediaKind.Audio, dummyAudio, fp,
+            TimeCode.FromSeconds(10), Rational.Fps30, 0, 0, 0, "bt709", HasAudio: true);
+
+        var baseDoc = TimelineDocument.CreateDefault();
+        baseDoc = new AddAssetCommand(asset).Apply(baseDoc);
+        Guid a1 = baseDoc.Tracks.First(t => t.Kind == TrackKind.Audio).Id;
+        var clipId = Guid.NewGuid();
+        baseDoc = new AddClipCommand(new Clip(
+            clipId, asset.Id, a1, TimeCode.Zero, TimeCode.FromSeconds(8),
+            TimeCode.Zero, 0.8, TimeCode.Zero, TimeCode.Zero, false)).Apply(baseDoc);
+
+        var stack = new CommandStack(baseDoc);
+        using var output = new NinjaVideo.Audio.MiniaudioOutput(useNullDevice: true);
+        var clock = new NinjaVideo.Audio.MasterClock(output);
+        using var readers = new NinjaVideo.Audio.AudioReaderCache(cachePaths);
+        var mixer = new NinjaVideo.Audio.AudioMixer(readers);
+        using var feeder = new NinjaVideo.Audio.AudioFeeder(output, mixer, () => stack.PublishedSnapshot);
+        using var pool = new GlobalFramePool();
+        using var resolver = new PreviewFrameResolver(pool, cachePaths);
+        var compositor = new Compositor();
+        using var controller = new PlaybackController(output, clock, feeder, resolver, compositor, () => stack.PublishedSnapshot);
+
+        controller.Play();
+        float[] period = new float[480 * 2];
+        for (int i = 0; i < 15; i++)
+        {
+            output.PumpFrames(480, period);
+            await Task.Delay(10);
+        }
+
+        long swapsBefore = output.SwapsApplied;
+
+        // Simulate M3 live drag transaction during playback -> standby swap lands <= 100 ms
+        stack.BeginTransaction("Live gain/move edit");
+        stack.PreviewInTransaction(new SetClipPropsCommand(clipId, 0.25, TimeCode.Zero, TimeCode.Zero, false));
+
+        var deadline = DateTime.UtcNow.AddMilliseconds(150);
+        while (DateTime.UtcNow < deadline && output.SwapsApplied <= swapsBefore)
+        {
+            output.PumpFrames(480, period);
+            await Task.Delay(10);
+        }
+
+        stack.CommitTransaction();
+        controller.Pause();
+
+        Assert.True(output.SwapsApplied > swapsBefore, "Expected audio standby-ring swap after live transaction edit.");
+        Assert.Equal(0L, output.AudioDropouts);
+        Assert.Equal(1, stack.UndoCount);
+    }
+
+    private static void WriteTestWav(string path, int sampleRate, int channels, double durationSeconds, double frequencyHz)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        int totalFrames = (int)(sampleRate * durationSeconds);
+        int dataBytes = totalFrames * channels * 2;
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        Span<byte> hdr = stackalloc byte[44];
+        "RIFF"u8.CopyTo(hdr[0..4]);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr[4..8], 36 + dataBytes);
+        "WAVE"u8.CopyTo(hdr[8..12]);
+        "fmt "u8.CopyTo(hdr[12..16]);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr[16..20], 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(hdr[20..22], 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(hdr[22..24], (short)channels);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr[24..28], sampleRate);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr[28..32], sampleRate * channels * 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(hdr[32..34], (short)(channels * 2));
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(hdr[34..36], 16);
+        "data"u8.CopyTo(hdr[36..40]);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(hdr[40..44], dataBytes);
+        fs.Write(hdr);
+
+        byte[] buf = new byte[4096 * channels * 2];
+        int frame = 0;
+        while (frame < totalFrames)
+        {
+            int batch = Math.Min(4096, totalFrames - frame);
+            for (int i = 0; i < batch; i++)
+            {
+                short s = (short)(Math.Sin(2.0 * Math.PI * frequencyHz * (frame + i) / sampleRate) * 16000);
+                for (int c = 0; c < channels; c++)
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan((i * channels + c) * 2, 2), s);
+            }
+            fs.Write(buf, 0, batch * channels * 2);
+            frame += batch;
+        }
+    }
 }

@@ -93,6 +93,56 @@ public sealed class WaveformReader : IDisposable
         return any ? new WaveformPeak(min, max) : new WaveformPeak(0, 0);
     }
 
+    /// <summary>
+    /// Reads all waveform peaks in a single sequential pass, downsampling to <paramref name="targetBucketsPerSec"/>.
+    /// </summary>
+    public (short[] Min, short[] Max) ReadDownsampled(int targetBucketsPerSec)
+    {
+        if (BucketCount == 0 || BucketsPerSec == 0 || targetBucketsPerSec <= 0)
+            return ([], []);
+
+        double durationSec = (double)BucketCount / BucketsPerSec;
+        int outCount = Math.Max(1, (int)Math.Ceiling(durationSec * targetBucketsPerSec));
+        var mins = new short[outCount];
+        var maxs = new short[outCount];
+        Array.Fill(mins, short.MaxValue);
+        Array.Fill(maxs, short.MinValue);
+
+        byte[] buf = new byte[16384 * 4];
+        _stream.Seek(HeaderSizeBytes, SeekOrigin.Begin);
+        long rawIndex = 0;
+
+        while (true)
+        {
+            int bytesRead = _stream.Read(buf, 0, buf.Length);
+            int pairs = bytesRead / 4;
+            if (pairs == 0) break;
+
+            for (int i = 0; i < pairs; i++)
+            {
+                int dstIdx = (int)((rawIndex * targetBucketsPerSec) / BucketsPerSec);
+                if (dstIdx >= outCount) dstIdx = outCount - 1;
+
+                short lo = BinaryPrimitives.ReadInt16LittleEndian(buf.AsSpan(i * 4, 2));
+                short hi = BinaryPrimitives.ReadInt16LittleEndian(buf.AsSpan(i * 4 + 2, 2));
+                if (lo < mins[dstIdx]) mins[dstIdx] = lo;
+                if (hi > maxs[dstIdx]) maxs[dstIdx] = hi;
+                rawIndex++;
+            }
+        }
+
+        for (int i = 0; i < outCount; i++)
+        {
+            if (mins[i] > maxs[i])
+            {
+                mins[i] = 0;
+                maxs[i] = 0;
+            }
+        }
+
+        return (mins, maxs);
+    }
+
     public static void WriteFile(string outputPath, IReadOnlyList<WaveformPeak> peaks, uint sampleRate = DefaultSampleRate, uint bucketsPerSec = DefaultBucketsPerSec)
     {
         string? dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));

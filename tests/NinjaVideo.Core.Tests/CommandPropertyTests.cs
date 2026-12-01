@@ -148,6 +148,197 @@ public class CommandPropertyTests
         Assert.Equal(CommandStack.MaxEntries, stack.UndoCount);
     }
 
+    [Fact]
+    public void PreviewInTransaction_AvoidsCumulativeRippleDrift_CommitsAsSingleUndo_AndCancelsCleanly()
+    {
+        var doc = CreateSeededDocument();
+        var stack = new CommandStack(doc);
+        var fps = doc.Settings.Fps;
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var vAsset = doc.Assets.First(a => a.Kind == MediaKind.Video);
+
+        var c1 = Guid.NewGuid();
+        var c2 = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            c1, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(60, fps),
+            TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        stack.Execute(new AddClipCommand(new Clip(
+            c2, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(60, fps),
+            TimeCode.FromFrames(90, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        var preDrag = stack.Document;
+
+        // Drag clip 1 with ripple right, then back to start -> neighbor c2 must return cleanly without drift
+        stack.BeginTransaction("Ripple drag");
+        stack.PreviewInTransaction(new MoveClipCommand(c1, v1, TimeCode.FromFrames(30, fps), Ripple: true));
+        Assert.Equal(TimeCode.FromFrames(120, fps), stack.Document.Clips.Single(c => c.Id == c2).TrackStart);
+
+        stack.PreviewInTransaction(new MoveClipCommand(c1, v1, TimeCode.Zero, Ripple: true));
+        Assert.Equal(TimeCode.FromFrames(90, fps), stack.Document.Clips.Single(c => c.Id == c2).TrackStart);
+
+        // ESC mid-drag restores exact pre-drag document
+        stack.PreviewInTransaction(new MoveClipCommand(c1, v1, TimeCode.FromFrames(45, fps), Ripple: true));
+        stack.CancelTransaction();
+        Assert.Equal(preDrag, stack.Document);
+        Assert.Equal(2, stack.UndoCount);
+
+        // New drag commit collapses to 1 undo entry
+        stack.BeginTransaction("Trim clip");
+        stack.PreviewInTransaction(new TrimClipCommand(c1, TrimLeftEdge: false, TimeCode.FromFrames(-15, fps), Ripple: true));
+        stack.PreviewInTransaction(new TrimClipCommand(c1, TrimLeftEdge: false, TimeCode.FromFrames(-30, fps), Ripple: true));
+        stack.CommitTransaction();
+
+        Assert.Equal(3, stack.UndoCount);
+        Assert.Equal(TimeCode.FromFrames(30, fps), stack.Document.Clips.Single(c => c.Id == c1).Length);
+        Assert.Equal(TimeCode.FromFrames(60, fps), stack.Document.Clips.Single(c => c.Id == c2).TrackStart);
+
+        stack.Undo();
+        Assert.Equal(preDrag, stack.Document);
+    }
+
+    [Fact]
+    public void RandomM3Edits_SaveAndReload_PreservesExactDocumentAndInvariants()
+    {
+        var rng = new Random(2026);
+        var stack = new CommandStack(CreateSeededDocument());
+        var fps = stack.Document.Settings.Fps;
+
+        for (int i = 0; i < 200; i++)
+        {
+            var cmd = GenerateRandomValidCommand(rng, stack.Document, fps);
+            if (cmd is null) continue;
+            try
+            {
+                stack.Execute(cmd);
+                Assert.Empty(TimelineInvariants.Validate(stack.Document));
+            }
+            catch (InvalidOperationException)
+            {
+                Assert.Empty(TimelineInvariants.Validate(stack.Document));
+            }
+        }
+
+        string tempFile = Path.Combine(Path.GetTempPath(), $"nv-m3-roundtrip-{Guid.NewGuid():N}.nvp");
+        try
+        {
+            ProjectSerializer.SaveProject(tempFile, stack.Document);
+            var (loaded, _, _) = ProjectSerializer.LoadProjectWithFallback(tempFile);
+            Assert.Empty(TimelineInvariants.Validate(loaded));
+            Assert.Equal(
+                ProjectSerializer.SerializeToUtf8Bytes(stack.Document),
+                ProjectSerializer.SerializeToUtf8Bytes(loaded));
+        }
+        finally
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+        }
+    }
+
+    [Fact]
+    public void TwoHundredClipTimeline_SnapAndLiveTransactionPreview_CompletesUnderBudget()
+    {
+        var doc = CreateSeededDocument();
+        var stack = new CommandStack(doc);
+        var fps = doc.Settings.Fps;
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var vAsset = doc.Assets.First(a => a.Kind == MediaKind.Video);
+
+        Guid? lastClip = null;
+        for (int i = 0; i < 200; i++)
+        {
+            var id = Guid.NewGuid();
+            lastClip = id;
+            stack.Execute(new AddClipCommand(new Clip(
+                id, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(30, fps),
+                TimeCode.FromFrames(i * 30L, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        }
+
+        Assert.Equal(200, stack.Document.Clips.Length);
+        var edges = stack.Document.Clips.SelectMany(c => new[] { c.TrackStart, c.TrackEnd }).ToArray();
+        var threshold = TimeCode.FromFrames(4, fps);
+
+        stack.BeginTransaction("Drag on 200-clip timeline");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 60; i++)
+        {
+            var target = TimeCode.FromFrames(6000 + i, fps);
+            var snapped = TimelineSnapping.Snap(target, edges, threshold);
+            stack.PreviewInTransaction(new MoveClipCommand(lastClip!.Value, v1, snapped.SnappedTime, Ripple: false));
+        }
+        sw.Stop();
+        stack.CommitTransaction();
+
+        double avgMs = sw.Elapsed.TotalMilliseconds / 60.0;
+        Assert.True(avgMs < 5.0, $"Expected 200-clip snap + live transaction preview < 5.0 ms/op, got {avgMs:F2} ms");
+    }
+
+    [Fact]
+    public void DetachedAudioClip_CanMoveHorizontallyAndAcrossAudioTracks()
+    {
+        var doc = CreateSeededDocument();
+        var stack = new CommandStack(doc);
+        var fps = doc.Settings.Fps;
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var a1 = doc.Tracks.First(t => t.Kind == TrackKind.Audio).Id;
+        var a2 = doc.Tracks.Last(t => t.Kind == TrackKind.Audio).Id;
+        var vAsset = doc.Assets.First(a => a.Kind == MediaKind.Video);
+
+        var vClipId = Guid.NewGuid();
+        var aClipId = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            vClipId, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(90, fps),
+            TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        stack.Execute(new DetachAudioCommand(vClipId, aClipId, a1));
+
+        // Move horizontally on A1, then move to A2
+        stack.Execute(new MoveClipCommand(aClipId, a1, TimeCode.FromFrames(60, fps)));
+        Assert.Equal(TimeCode.FromFrames(60, fps), stack.Document.Clips.Single(c => c.Id == aClipId).TrackStart);
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        stack.Execute(new MoveClipCommand(aClipId, a2, TimeCode.FromFrames(120, fps)));
+        var moved = stack.Document.Clips.Single(c => c.Id == aClipId);
+        Assert.Equal(a2, moved.TrackId);
+        Assert.Equal(TimeCode.FromFrames(120, fps), moved.TrackStart);
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        stack.Undo();
+        Assert.Equal(a1, stack.Document.Clips.Single(c => c.Id == aClipId).TrackId);
+    }
+
+    [Fact]
+    public void RemoveTrackCommand_RemovesAddedTrackAndRestoresOnUndo_WhileProtectingLastTrackOfKind()
+    {
+        var doc = CreateSeededDocument();
+        var stack = new CommandStack(doc);
+        var fps = doc.Settings.Fps;
+        var vAsset = doc.Assets.First(a => a.Kind == MediaKind.Video);
+
+        var v2 = new Track(Guid.NewGuid(), TrackKind.Video, "V2", 1.0, false, false, 72);
+        stack.Execute(new AddTrackCommand(v2));
+        Assert.Equal(2, stack.Document.Tracks.Count(t => t.Kind == TrackKind.Video));
+
+        var v2ClipId = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            v2ClipId, vAsset.Id, v2.Id, TimeCode.Zero, TimeCode.FromFrames(30, fps),
+            TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        stack.Execute(new RemoveTrackCommand(v2.Id));
+        Assert.DoesNotContain(stack.Document.Tracks, t => t.Id == v2.Id);
+        Assert.DoesNotContain(stack.Document.Clips, c => c.Id == v2ClipId);
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        // Undo restores V2 and its clip
+        stack.Undo();
+        Assert.Contains(stack.Document.Tracks, t => t.Id == v2.Id);
+        Assert.Contains(stack.Document.Clips, c => c.Id == v2ClipId);
+
+        // Removing the only remaining Video track (V1) must fail
+        var v1Id = stack.Document.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        stack.Execute(new RemoveTrackCommand(v2.Id));
+        Assert.Throws<InvalidOperationException>(() => stack.Execute(new RemoveTrackCommand(v1Id)));
+    }
+
     private static TimelineDocument CreateSeededDocument()
     {
         var baseDoc = TimelineDocument.CreateDefault();

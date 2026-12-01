@@ -8,6 +8,7 @@ namespace NinjaVideo.Core;
 [JsonDerivedType(typeof(RemoveAssetCommand), "remove_asset")]
 [JsonDerivedType(typeof(RelinkAssetCommand), "relink_asset")]
 [JsonDerivedType(typeof(AddTrackCommand), "add_track")]
+[JsonDerivedType(typeof(RemoveTrackCommand), "remove_track")]
 [JsonDerivedType(typeof(SetTrackPropsCommand), "set_track_props")]
 [JsonDerivedType(typeof(AddClipCommand), "add_clip")]
 [JsonDerivedType(typeof(MoveClipCommand), "move_clip")]
@@ -243,12 +244,87 @@ public sealed record AddTrackCommand(Track Track) : ITimelineCommand
     {
         if (doc.Tracks.Any(t => t.Id == Track.Id))
             throw new InvalidOperationException($"Track {Track.Id} already exists.");
+
+        if (Track.Kind == TrackKind.Video)
+        {
+            int insertIdx = 0;
+            for (int i = 0; i < doc.Tracks.Length; i++)
+            {
+                if (doc.Tracks[i].Kind == TrackKind.Video)
+                    insertIdx = i + 1;
+            }
+            return doc with { Tracks = doc.Tracks.Insert(insertIdx, Track) };
+        }
+
         return doc with { Tracks = doc.Tracks.Add(Track) };
     }
 
     public TimelineDocument Revert(TimelineDocument doc)
     {
         return doc with { Tracks = doc.Tracks.RemoveAll(t => t.Id == Track.Id) };
+    }
+}
+
+public sealed record RemoveTrackCommand(
+    Guid TrackId,
+    [property: JsonIgnore] Track? RemovedTrack = null,
+    [property: JsonIgnore] int RemovedIndex = -1,
+    [property: JsonIgnore] ImmutableArray<Clip> PreviousClips = default,
+    [property: JsonIgnore] ImmutableArray<Transition> PreviousTransitions = default) : ITimelineCommand
+{
+    [JsonIgnore] public string Title => RemovedTrack is not null ? $"Remove track {RemovedTrack.Name}" : "Remove track";
+
+    public ITimelineCommand Bind(TimelineDocument doc)
+    {
+        int idx = -1;
+        for (int i = 0; i < doc.Tracks.Length; i++)
+        {
+            if (doc.Tracks[i].Id == TrackId) { idx = i; break; }
+        }
+        if (idx < 0)
+            throw new InvalidOperationException($"Track {TrackId} not found.");
+
+        return this with
+        {
+            RemovedTrack = doc.Tracks[idx],
+            RemovedIndex = idx,
+            PreviousClips = doc.Clips,
+            PreviousTransitions = doc.Transitions
+        };
+    }
+
+    public TimelineDocument Apply(TimelineDocument doc)
+    {
+        var track = doc.Tracks.FirstOrDefault(t => t.Id == TrackId)
+            ?? throw new InvalidOperationException($"Track {TrackId} not found.");
+
+        if (doc.Tracks.Count(t => t.Kind == track.Kind) <= 1)
+            throw new InvalidOperationException($"Cannot remove the last {track.Kind} track.");
+
+        var nextTracks = doc.Tracks.RemoveAll(t => t.Id == TrackId);
+        var nextClips = CommandHelpers.SortClips(doc with { Tracks = nextTracks }, doc.Clips.Where(c => c.TrackId != TrackId));
+        var nextTransitions = CommandHelpers.PruneInvalidTransitions(doc, nextClips)
+            .Where(tr => tr.TrackId != TrackId)
+            .ToImmutableArray();
+
+        var nextDoc = doc with { Tracks = nextTracks, Clips = nextClips, Transitions = nextTransitions };
+        TimelineInvariants.EnsureValid(nextDoc);
+        return nextDoc;
+    }
+
+    public TimelineDocument Revert(TimelineDocument doc)
+    {
+        if (RemovedTrack is null || RemovedIndex < 0)
+            throw new InvalidOperationException("RemoveTrackCommand must be bound before reverting.");
+
+        int idx = Math.Clamp(RemovedIndex, 0, doc.Tracks.Length);
+        var nextTracks = doc.Tracks.Insert(idx, RemovedTrack);
+        return doc with
+        {
+            Tracks = nextTracks,
+            Clips = PreviousClips,
+            Transitions = PreviousTransitions
+        };
     }
 }
 
@@ -380,13 +456,19 @@ public sealed record MoveClipCommand(
         var clip = doc.Clips.FirstOrDefault(c => c.Id == ClipId)
             ?? throw new InvalidOperationException($"Clip {ClipId} not found.");
         var asset = doc.Assets.First(a => a.Id == clip.AssetId);
+        var sourceTrack = doc.Tracks.FirstOrDefault(t => t.Id == clip.TrackId)
+            ?? throw new InvalidOperationException($"Track {clip.TrackId} not found.");
         var targetTrack = doc.Tracks.FirstOrDefault(t => t.Id == TargetTrackId)
             ?? throw new InvalidOperationException($"Track {TargetTrackId} not found.");
 
+        // Detached audio clips originate from a Video asset on an Audio track and move between Audio tracks.
         bool kindOk = asset.Kind switch
         {
-            MediaKind.Video or MediaKind.Image => targetTrack.Kind == TrackKind.Video,
             MediaKind.Audio => targetTrack.Kind == TrackKind.Audio,
+            MediaKind.Image => targetTrack.Kind == TrackKind.Video,
+            MediaKind.Video => sourceTrack.Kind == TrackKind.Audio
+                ? targetTrack.Kind == TrackKind.Audio
+                : targetTrack.Kind == TrackKind.Video,
             _ => false
         };
         if (!kindOk)

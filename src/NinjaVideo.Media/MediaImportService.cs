@@ -59,17 +59,20 @@ public sealed class MediaImportService : IDisposable
             _dispatchToUi = action => { lock (uiSync) action(); };
         }
 
-        if (_hwProbe is not null)
-        {
-            _ = Task.Run(() => _hwProbe.ProbeAsync());
-        }
-
         _jobFarm.JobCompleted += rec =>
         {
             _jobHistory.Enqueue(rec);
             while (_jobHistory.Count > 256)
                 _jobHistory.TryDequeue(out _);
         };
+    }
+
+    public void WarmHardwareProbeInBackground()
+    {
+        if (_hwProbe is not null)
+        {
+            _ = Task.Run(() => _hwProbe.ProbeAsync());
+        }
     }
 
     public bool IsFfmpegAvailable => _binaries is not null;

@@ -40,3 +40,15 @@ Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5
 | 60 Hz rapid-edit burst (5 s, 300 edits) | Reuse handshake holds, coalesced | **0 dropouts**, swaps coalesced | Verified by `RapidEditBurst_60HzSnapshotChangesFor5Seconds_HoldsReuseHandshakeAndCoalesces` |
 | Head→full proxy handoff past 15 s | Seamless reopen, no EOF drop | **Pass** (reopens `proxy.mkv` at 16.5 s) | Verified by `ClipDecoder_HeadToFullProxyHandoff_ContinuesSeamlesslyPast15Seconds` |
 | Headless playback soak (`NinjaVideo.SoakTests --soak-seconds=5`) | 0 audio drops, ≤ 5 video drops, \|drift\| ≤ 10 ms | **0 audio drops, 0 video drops, 0.00 ms drift, +3 KB MemDelta** | Null-device pure-C callback soak; 10-min/30-min real-device runs require interactive/audio-device environment |
+
+## M3 — Editing
+
+| Criterion / Check | Target | Measured | Notes |
+|---|---|---|---|
+| Cold start with full M3 UI (`--smoke-startup`, Release) | < 1,500 ms | **1,285.7 ms** | Deferred background `HardwareEncoderProbe` off cold startup (`WarmHardwareProbeInBackground` runs post-`Opened`) |
+| 200-clip `TimelineControl` Skia render across zoom/pan/drag (`NinjaVideo.SoakTests --bench-m3`, 1400×260) | ≤ 8.0 ms (≥ 60 fps sustained) | **3.68 ms avg (~272.0 fps), max 10.23 ms** | Pooled geometries + LRU waveform/text/thumb caches; headless `RenderTargetBitmap` (interactive GUI run still manual) |
+| Timeline thumbnail LRU bound (`TimelineMediaCache`) | Bounded (`DefaultMaxThumbnailEntries = 384`) | **Pass (`16/16` evicted & disposed)** | Verified in `--bench-m3` with deferred UI-thread bitmap disposal |
+| 200-clip snap + live `PreviewInTransaction` move | < 5.0 ms/op | **Pass** | Verified by `TwoHundredClipTimeline_SnapAndLiveTransactionPreview_CompletesUnderBudget` |
+| Transaction drag collapse & `ESC` cancel | 1 undo step; exact restore on cancel | **Pass** | Verified by `PreviewInTransaction_AvoidsCumulativeRippleDrift_CommitsAsSingleUndo_AndCancelsCleanly` |
+| Live edit during playback adoption | ≤ 100 ms, 0 audio drops | **Pass (0 dropouts)** | Headless null-device check (`PlaybackController_LiveTransactionEdit_AdoptsNewSnapshotWithin100msWithoutDropouts`); real-device run pending human verification |
+| Randomized M3 edit sequences + save/reload | Byte-identical roundtrip & invariants valid | **Pass (58/58 tests)** | Verified by `RandomM3Edits_SaveAndReload_PreservesExactDocumentAndInvariants` + 500-cmd × 3-seed property tests |

@@ -10,5 +10,6 @@
     <ProjectReference Include="..\..\src\NinjaVideo.Media\NinjaVideo.Media.csproj" />
     <ProjectReference Include="..\..\src\NinjaVideo.Audio\NinjaVideo.Audio.csproj" />
     <ProjectReference Include="..\..\src\NinjaVideo.Compositing\NinjaVideo.Compositing.csproj" />
+    <ProjectReference Include="..\..\src\NinjaVideo.App\NinjaVideo.App.csproj" />
   </ItemGroup>
 </Project>

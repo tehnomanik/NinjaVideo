@@ -102,6 +102,7 @@ public partial class App : Application
     private void InitializePlaybackEngine()
     {
         if (_session is null || _mediaService is null) return;
+        _mediaService.WarmHardwareProbeInBackground();
         _audioOutput = new MiniaudioOutput(useNullDevice: false);
         var clock = new MasterClock(_audioOutput);
         _audioReaders = new AudioReaderCache(_mediaService.CachePaths);
