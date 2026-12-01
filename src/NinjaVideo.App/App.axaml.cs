@@ -6,6 +6,7 @@ using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using NinjaVideo.App.ViewModels;
 using NinjaVideo.Core;
+using NinjaVideo.Media;
 
 namespace NinjaVideo.App;
 
@@ -13,6 +14,7 @@ public partial class App : Application
 {
     private ProjectSession? _session;
     private CrashRecoveryService? _crashService;
+    private MediaImportService? _mediaService;
     private bool _handlingCrash;
 
     public override void Initialize()
@@ -27,13 +29,22 @@ public partial class App : Application
 
         _crashService = new CrashRecoveryService(paths);
         _session = new ProjectSession(paths);
+        _mediaService = new MediaImportService(
+            paths,
+            action =>
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                    action();
+                else
+                    Dispatcher.UIThread.Post(action);
+            });
 
         WireGlobalExceptionHandlers();
 
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var pendingRecovery = _crashService.CheckPendingRecovery();
-            var vm = new MainWindowViewModel(_session, _crashService, pendingRecovery);
+            var vm = new MainWindowViewModel(_session, _crashService, _mediaService, pendingRecovery);
             var mainWindow = new MainWindow
             {
                 DataContext = vm
@@ -55,7 +66,11 @@ public partial class App : Application
             };
 
             desktop.MainWindow = mainWindow;
-            desktop.ShutdownRequested += (_, _) => _session?.Dispose();
+            desktop.ShutdownRequested += (_, _) =>
+            {
+                _mediaService?.Dispose();
+                _session?.Dispose();
+            };
         }
 
         base.OnFrameworkInitializationCompleted();

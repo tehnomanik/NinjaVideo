@@ -9,9 +9,9 @@
         MinWidth="1280" MinHeight="800"
         WindowStartupLocation="CenterScreen">
 
-  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto">
+  <Grid RowDefinitions="Auto,Auto,Auto,*,Auto">
 
-    <!-- Crash recovery banner (shown only if crash marker exists on launch) -->
+    <!-- Crash recovery banner -->
     <Border Grid.Row="0"
             IsVisible="{Binding HasPendingRecovery}"
             Background="#3C2B14"
@@ -29,15 +29,33 @@
       </DockPanel>
     </Border>
 
+    <!-- Relink banner (missing / modified media files) -->
+    <Border Grid.Row="1"
+            IsVisible="{Binding HasMissingAssets}"
+            Background="#3A1E24"
+            BorderBrush="#C74E5B"
+            BorderThickness="0,0,0,1"
+            Padding="12,8">
+      <DockPanel LastChildFill="True">
+        <Button DockPanel.Dock="Right"
+                Content="Relink..."
+                Click="OnRelinkClick"
+                Classes="toolbar" />
+        <TextBlock Text="{Binding RelinkBannerText}"
+                   VerticalAlignment="Center"
+                   Foreground="#FFC7CF" />
+      </DockPanel>
+    </Border>
+
     <!-- Top Toolbar -->
-    <Border Grid.Row="1" Classes="panel" BorderThickness="0,0,0,1" Padding="10,7">
+    <Border Grid.Row="2" Classes="panel" BorderThickness="0,0,0,1" Padding="10,7">
       <DockPanel LastChildFill="False">
         <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="6">
           <Button Content="New" Command="{Binding NewProjectCommand}" Classes="toolbar" />
           <Button Content="Open" Click="OnOpenClick" Classes="toolbar" ToolTip.Tip="Open project (Ctrl+O)" />
           <Button Content="Save" Click="OnSaveClick" Classes="toolbar" ToolTip.Tip="Save project (Ctrl+S)" />
           <Border Width="1" Background="#343A46" Margin="4,2" />
-          <Button Content="Import" Command="{Binding ImportPlaceholderCommand}" Classes="toolbar" ToolTip.Tip="Import media (Ctrl+I)" />
+          <Button Content="Import" Click="OnImportClick" Classes="toolbar" ToolTip.Tip="Import media (Ctrl+I)" />
           <Button Content="Undo" Command="{Binding UndoCommand}" IsEnabled="{Binding CanUndo}" ToolTip.Tip="{Binding UndoLabel}" Classes="toolbar" />
           <Button Content="Redo" Command="{Binding RedoCommand}" IsEnabled="{Binding CanRedo}" ToolTip.Tip="{Binding RedoLabel}" Classes="toolbar" />
           <Border Width="1" Background="#343A46" Margin="4,2" />
@@ -57,23 +75,34 @@
     </Border>
 
     <!-- Main Workspace (Bin | Preview + Transport | Inspector) + Timeline Splitter -->
-    <Grid Grid.Row="2" RowDefinitions="*,6,260">
+    <Grid Grid.Row="3" RowDefinitions="*,6,260">
 
       <!-- Upper 3-column region -->
-      <Grid Grid.Row="0" ColumnDefinitions="240,*,Auto">
+      <Grid Grid.Row="0" ColumnDefinitions="260,*,Auto">
 
         <!-- Media Bin -->
         <Border Grid.Column="0" Classes="panel" BorderThickness="0,0,1,0" Padding="10">
           <Grid RowDefinitions="Auto,Auto,*">
             <DockPanel Grid.Row="0" Margin="0,0,0,8">
-              <Button DockPanel.Dock="Right" Content="+" Command="{Binding ImportPlaceholderCommand}" Classes="toolbar" Padding="8,3" ToolTip.Tip="Import media" />
+              <Button DockPanel.Dock="Right" Content="+" Click="OnImportClick" Classes="toolbar" Padding="8,3" ToolTip.Tip="Import media (Ctrl+I)" />
               <TextBlock Text="MEDIA BIN" FontSize="11" FontWeight="SemiBold" Foreground="#8C96A8" VerticalAlignment="Center" />
             </DockPanel>
-            <TextBox Grid.Row="1"
-                     Text="{Binding BinSearchText}"
-                     Watermark="Search media..."
-                     Margin="0,0,0,10" />
+
+            <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+              <TextBox Grid.Column="0"
+                       Text="{Binding BinSearchText}"
+                       Watermark="Search media..."
+                       Margin="0,0,6,0" />
+              <ComboBox Grid.Column="1"
+                        ItemsSource="{Binding SortFields}"
+                        SelectedItem="{Binding SelectedSortField}"
+                        Width="86"
+                        FontSize="11" />
+            </Grid>
+
+            <!-- Empty state -->
             <Border Grid.Row="2"
+                    IsVisible="{Binding IsBinEmpty}"
                     Background="#171A20"
                     BorderBrush="#282D37"
                     BorderThickness="1"
@@ -90,17 +119,61 @@
                            FontSize="12"
                            Foreground="#6E7787" />
                 <Button Content="Import Media"
-                        Command="{Binding ImportPlaceholderCommand}"
+                        Click="OnImportClick"
                         HorizontalAlignment="Center"
                         Classes="toolbar" />
               </StackPanel>
             </Border>
+
+            <!-- Virtualized Media Bin List -->
+            <ListBox Grid.Row="2"
+                     x:Name="MediaBinList"
+                     IsVisible="{Binding HasBinItems}"
+                     ItemsSource="{Binding MediaBinItems}"
+                     Background="Transparent"
+                     BorderThickness="0"
+                     DoubleTapped="OnMediaBinDoubleTapped"
+                     PointerPressed="OnMediaBinPointerPressed"
+                     PointerMoved="OnMediaBinPointerMoved">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:MediaBinItemViewModel">
+                  <Border Background="#171A20"
+                          BorderBrush="#282D37"
+                          BorderThickness="1"
+                          CornerRadius="5"
+                          Padding="6"
+                          Margin="0,0,0,4"
+                          ToolTip.Tip="{Binding ErrorTooltip}">
+                    <Grid ColumnDefinitions="64,*">
+                      <Border Grid.Column="0" Width="64" Height="38" Background="#0D0F13" CornerRadius="3" ClipToBounds="True" Margin="0,0,8,0">
+                        <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                      </Border>
+                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding FileName}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                          <TextBlock Text="{Binding DurationText}" FontFamily="Consolas, Menlo, monospace" FontSize="10" Foreground="#9AA4B5" />
+                          <TextBlock Text="{Binding DetailsText}" FontSize="10" Foreground="#6E7787" />
+                        </StackPanel>
+                        <Border Background="{Binding StatusColorHex}"
+                                CornerRadius="3"
+                                Padding="5,1"
+                                HorizontalAlignment="Left">
+                          <TextBlock Text="{Binding StatusText}" FontSize="10" Foreground="#F0F3F8" />
+                        </Border>
+                      </StackPanel>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
           </Grid>
         </Border>
 
         <!-- Preview & Transport -->
         <Grid Grid.Column="1" RowDefinitions="*,Auto" Background="#101216">
-          <!-- Preview viewport -->
           <Grid Grid.Row="0" Margin="14">
             <Border Background="#090A0D"
                     BorderBrush="#252932"
@@ -118,7 +191,6 @@
                              HorizontalAlignment="Center" />
                 </StackPanel>
 
-                <!-- Quality indicator chip -->
                 <Border HorizontalAlignment="Right"
                         VerticalAlignment="Top"
                         Margin="10"
@@ -166,7 +238,7 @@
           </Border>
         </Grid>
 
-        <!-- Inspector (collapsible right panel) -->
+        <!-- Inspector -->
         <Border Grid.Column="2"
                 Width="280"
                 IsVisible="{Binding IsInspectorVisible}"
@@ -190,10 +262,17 @@
                 <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding ProjectDurationText}" FontFamily="Consolas, Menlo, monospace" FontSize="12" HorizontalAlignment="Right" Margin="0,0,0,8" />
 
                 <TextBlock Grid.Row="4" Grid.Column="0" Text="Cache" FontSize="12" Foreground="#8C96A8" Margin="0,0,14,0" />
-                <TextBlock Grid.Row="4" Grid.Column="1" Text="0 B" FontSize="12" HorizontalAlignment="Right" />
+                <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding CacheUsageText}" FontSize="12" HorizontalAlignment="Right" />
               </Grid>
             </Border>
-            <TextBlock Text="Select a clip or transition to inspect its properties."
+
+            <Button Content="Clean unused caches"
+                    Command="{Binding CleanUnusedCachesCommand}"
+                    Classes="toolbar"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Center" />
+
+            <TextBlock Text="Double-click or drag an asset from the Media Bin onto the timeline."
                        FontSize="12"
                        Foreground="#6E7787"
                        TextWrapping="Wrap" />
@@ -210,7 +289,6 @@
           <!-- Track headers column -->
           <Border Grid.Column="0" BorderBrush="#2C313C" BorderThickness="0,0,1,0" Background="#1A1D24">
             <Grid RowDefinitions="28,*">
-              <!-- Corner above track headers (aligned with 28px ruler) -->
               <Border Grid.Row="0" BorderBrush="#2C313C" BorderThickness="0,0,0,1" Padding="8,0">
                 <DockPanel>
                   <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
@@ -221,7 +299,6 @@
                 </DockPanel>
               </Border>
 
-              <!-- Track header items -->
               <ItemsControl Grid.Row="1" ItemsSource="{Binding TrackHeaders}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:TrackHeaderViewModel">
@@ -257,7 +334,6 @@
             </Grid>
           </Border>
 
-          <!-- Custom single-pass TimelineControl -->
           <controls:TimelineControl Grid.Column="1"
                                     x:Name="Timeline"
                                     Document="{Binding Document}"
@@ -269,21 +345,21 @@
     </Grid>
 
     <!-- Status Bar -->
-    <Border Grid.Row="3" Classes="panel" BorderThickness="0,1,0,0" Padding="12,4">
+    <Border Grid.Row="4" Classes="panel" BorderThickness="0,1,0,0" Padding="12,4">
       <DockPanel LastChildFill="False">
         <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="16">
           <TextBlock Text="{Binding StatusMessage}" FontSize="11" Foreground="#9AA4B5" />
           <TextBlock Text="{Binding ColdStartText}" FontSize="11" Foreground="#6E7787" />
         </StackPanel>
         <TextBlock DockPanel.Dock="Right"
-                   Text="M0 Foundation • 540p Preview • 0 drops"
+                   Text="M1 Media In • 540p Preview • 0 drops"
                    FontSize="11"
                    Foreground="#7F8899" />
       </DockPanel>
     </Border>
 
     <!-- Non-blocking bottom-right toast overlay -->
-    <Border Grid.Row="2"
+    <Border Grid.Row="3"
             IsVisible="{Binding ToastMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"

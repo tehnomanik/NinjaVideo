@@ -9,3 +9,11 @@ TestResults/
 *.bak
 *.autosave-*.nvp
 *.journal
+tools/ffmpeg/win64/*.exe
+tools/ffmpeg/linux64/ffmpeg
+tools/ffmpeg/linux64/ffprobe
+tools/ffmpeg/osx64/ffmpeg
+tools/ffmpeg/osx64/ffprobe
+tools/ffmpeg/osxarm64/ffmpeg
+tools/ffmpeg/osxarm64/ffprobe
+

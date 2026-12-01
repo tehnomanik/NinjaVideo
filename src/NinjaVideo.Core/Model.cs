@@ -57,7 +57,10 @@ public sealed record MediaAsset(
     string ColorMatrix,
     [property: JsonIgnore] AssetState State = AssetState.Ready,
     [property: JsonIgnore] int ProxyProgressPercent = 0,
-    [property: JsonIgnore] string? ErrorSummary = null);
+    [property: JsonIgnore] string? ErrorSummary = null,
+    bool HasAudio = true,
+    string? ColorPrimaries = null,
+    string? ColorTransfer = null);
 
 public sealed record Track(
     Guid Id,

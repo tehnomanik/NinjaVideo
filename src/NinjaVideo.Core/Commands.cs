@@ -6,6 +6,7 @@ namespace NinjaVideo.Core;
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
 [JsonDerivedType(typeof(AddAssetCommand), "add_asset")]
 [JsonDerivedType(typeof(RemoveAssetCommand), "remove_asset")]
+[JsonDerivedType(typeof(RelinkAssetCommand), "relink_asset")]
 [JsonDerivedType(typeof(AddTrackCommand), "add_track")]
 [JsonDerivedType(typeof(SetTrackPropsCommand), "set_track_props")]
 [JsonDerivedType(typeof(AddClipCommand), "add_clip")]
@@ -173,6 +174,64 @@ public sealed record RemoveAssetCommand(Guid AssetId, [property: JsonIgnore] Med
         if (RemovedAsset is null)
             throw new InvalidOperationException("RemoveAssetCommand must be bound before reverting.");
         return doc with { Assets = doc.Assets.Add(RemovedAsset) };
+    }
+}
+
+public sealed record RelinkAssetCommand(
+    Guid AssetId,
+    string NewOriginalPath,
+    string NewFingerprint,
+    [property: JsonIgnore] string? PreviousOriginalPath = null,
+    [property: JsonIgnore] string? PreviousFingerprint = null) : ITimelineCommand
+{
+    [JsonIgnore] public string Title => $"Relink {Path.GetFileName(NewOriginalPath)}";
+
+    public ITimelineCommand Bind(TimelineDocument doc)
+    {
+        var asset = doc.Assets.FirstOrDefault(a => a.Id == AssetId)
+            ?? throw new InvalidOperationException($"Asset {AssetId} not found.");
+        return this with
+        {
+            PreviousOriginalPath = asset.OriginalPath,
+            PreviousFingerprint = asset.Fingerprint
+        };
+    }
+
+    public TimelineDocument Apply(TimelineDocument doc)
+    {
+        int idx = -1;
+        for (int i = 0; i < doc.Assets.Length; i++)
+        {
+            if (doc.Assets[i].Id == AssetId) { idx = i; break; }
+        }
+        if (idx < 0) throw new InvalidOperationException($"Asset {AssetId} not found.");
+
+        var updated = doc.Assets[idx] with
+        {
+            OriginalPath = NewOriginalPath,
+            Fingerprint = NewFingerprint
+        };
+        return doc with { Assets = doc.Assets.SetItem(idx, updated) };
+    }
+
+    public TimelineDocument Revert(TimelineDocument doc)
+    {
+        if (PreviousOriginalPath is null || PreviousFingerprint is null)
+            throw new InvalidOperationException("RelinkAssetCommand must be bound before reverting.");
+
+        int idx = -1;
+        for (int i = 0; i < doc.Assets.Length; i++)
+        {
+            if (doc.Assets[i].Id == AssetId) { idx = i; break; }
+        }
+        if (idx < 0) throw new InvalidOperationException($"Asset {AssetId} not found.");
+
+        var reverted = doc.Assets[idx] with
+        {
+            OriginalPath = PreviousOriginalPath,
+            Fingerprint = PreviousFingerprint
+        };
+        return doc with { Assets = doc.Assets.SetItem(idx, reverted) };
     }
 }
 

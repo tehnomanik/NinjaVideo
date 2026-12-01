@@ -25,4 +25,9 @@
     <ProjectReference Include="..\NinjaVideo.Audio\NinjaVideo.Audio.csproj" />
     <ProjectReference Include="..\NinjaVideo.Compositing\NinjaVideo.Compositing.csproj" />
   </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\tools\ffmpeg\win64\ffmpeg.exe')">
+    <Content Include="..\..\tools\ffmpeg\win64\ffmpeg.exe" Link="tools\ffmpeg\win64\ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\tools\ffmpeg\win64\ffprobe.exe" Link="tools\ffmpeg\win64\ffprobe.exe" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

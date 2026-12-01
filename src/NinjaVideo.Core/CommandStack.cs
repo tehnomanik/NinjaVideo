@@ -61,6 +61,27 @@ public sealed class CommandStack
         Publish(_document);
     }
 
+    /// <summary>
+    /// Updates runtime/probed fields of an asset and publishes a fresh MVCC snapshot
+    /// without pushing an entry onto the undo stack.
+    /// </summary>
+    public TimelineSnapshot? UpdateAssetInPlace(Guid assetId, Func<MediaAsset, MediaAsset> updater)
+    {
+        int idx = -1;
+        for (int i = 0; i < _document.Assets.Length; i++)
+        {
+            if (_document.Assets[i].Id == assetId) { idx = i; break; }
+        }
+        if (idx < 0) return null;
+
+        var current = _document.Assets[idx];
+        var updated = updater(current);
+        if (Equals(current, updated)) return null;
+
+        _document = _document with { Assets = _document.Assets.SetItem(idx, updated) };
+        return Publish(_document);
+    }
+
     public TimelineSnapshot Execute(ITimelineCommand command)
     {
         var bound = command.Bind(_document);

@@ -24,7 +24,7 @@ user drops/selects files
 ## ffprobe
 
 ```
-ffprobe -nostdin -hide_banner -loglevel error \
+ffprobe -hide_banner -loglevel error \
         -print_format json -show_format -show_streams <file>
 ```
 

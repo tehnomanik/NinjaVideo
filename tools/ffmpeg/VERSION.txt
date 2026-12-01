@@ -1,7 +1,8 @@
-# Bundled FFmpeg placeholder (populated in M1)
-# Expected per-platform static binaries:
-#   win64/ffmpeg.exe, win64/ffprobe.exe
-#   linux64/ffmpeg, linux64/ffprobe
-#   osx64/ffmpeg, osx64/ffprobe
-#   osxarm64/ffmpeg, osxarm64/ffprobe
-ffmpeg-version: pending-M1 (>= 6.0)
+# Pinned static FFmpeg binaries (downloaded by fetch-ffmpeg.ps1 or platform scripts)
+# Runtime resolution order (FfmpegLocator):
+#   1. App-local: <AppBase>/tools/ffmpeg/<platform>/ or <AppBase>/
+#   2. NINJAVIDEO_FFMPEG_DIR environment variable
+#   3. Dev workspace walk-up: tools/ffmpeg/<platform>/
+#   4. System PATH
+ffmpeg-version: 9.1 (gyan.dev essentials_build on win64)
+minimum-required: 6.0

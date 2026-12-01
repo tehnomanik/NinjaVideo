@@ -1,0 +1,30 @@
+# NinjaVideo — Measured Performance & Acceptance Results
+
+Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5`, `FFmpeg 9.1` static essentials, NVIDIA NVENC available).
+
+## M0 — Skeleton & Foundation
+
+| Criterion | Target | Measured | Notes |
+|---|---|---|---|
+| Cold start → editable empty timeline (`NinjaVideo.App.exe --smoke-startup`, Release) | < 1,500 ms | **1,280.9 ms** (range across runs: 1,101.5–1,377.0 ms) | Measured from `Program.Main` entry to `MainWindow.Opened` |
+| Save/load roundtrip byte-stability | Byte-identical | **Pass** | Verified in `NinjaVideo.Core.Tests` |
+| 500 random commands → 500 undos | Exact original document | **Pass** | Verified across 3 seeds (~55–92 ms/seed) |
+| Kill -9 injected during save/autosave/journal | Valid reopen, ≤ 1 cmd loss | **Pass** | 12-iteration subprocess `Process.Kill` harness + undo/redo crash tests |
+
+## M1 — Media In
+
+### 4K Proxy Transcode Benchmark (10 s 4K30 H.264 source, 35.17 MB → 540p CFR MKV)
+
+| Path | Command Profile | Wall Time | Output Size | Throughput |
+|---|---|---|---|---|
+| Hardware (`h264_nvenc`) | `-hwaccel auto` + `-c:v h264_nvenc -preset p2 -rc vbr -cq 23 -b:v 0` | **1,990.3 ms** | 2.81 MB | ~5.0× realtime |
+| Software (`libx264`) | `-c:v libx264 -preset ultrafast -tune fastdecode -crf 23` | **1,600.8 ms** | 3.43 MB | ~6.2× realtime |
+
+- **Observation**: On a 10 s 4K H.264 clip on this fast multi-core desktop CPU, one-shot NVENC/hwaccel initialization (~0.5–0.8 s) makes the short 10 s clip slightly slower on hardware (`0.8×` vs software), while still keeping CPU usage offloaded for the UI and producing smaller proxies (2.81 MB vs 3.43 MB). On longer clips or 4K HEVC/AV1 phone footage, `-hwaccel auto` + NVENC amortizes init overhead.
+- **Software fallback verification**: `HardwareProxyFailure_FallsBackToSoftwareArgsWithinRetryBudget` confirms attempt-0 hardware failure retries automatically on attempt-1 with `libx264 -preset ultrafast -tune fastdecode`.
+
+### Pipeline & Correctness Checks
+
+- **Hostile corpus (`FfprobeTests.HostileCorpus_NeverCrashesOrHangs_QuarantinesAllInvalidFiles`)**: zero-byte, text-as-mp4, header-only MP4, and random-garbage MKV all quarantine cleanly with stderr summaries without entering `TimelineDocument` or crashing/hanging.
+- **Two-phase proxy + derived caches (`ImportPipeline_GeneratesHeadProxyFullProxyAudioWaveThumbs_AndMapsThumbTimesAccurately`)**: 18 s 720p video with 440 Hz audio generates `proxy-head.mkv` (15 s), `proxy.mkv`, `audio.wav` (48 kHz stereo `pcm_s16le`, mmapped via `AudioWaveReader`), `wave.bin` (`NVWV` 8 kHz / 1000 buckets/s), and `thumbs/%06d.jpg` + `.complete` marker in ~2–3 s total.
+- **UI responsiveness during import (criterion 10)**: all `ffprobe`, transcode, audio, waveform, and thumbnail jobs execute in background `JobFarm` subprocesses (`<= 2` transcodes, `<= 2` light jobs), leaving the UI dispatcher unblocked (manual interactive 55+ fps check pending human run).

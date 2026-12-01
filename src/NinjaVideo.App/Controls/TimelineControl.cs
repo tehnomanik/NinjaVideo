@@ -69,7 +69,12 @@ public sealed class TimelineControl : Control
     {
         ClipToBounds = true;
         Focusable = true;
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, OnDragOver);
+        AddHandler(DragDrop.DropEvent, OnDrop);
     }
+
+    public event Action<Guid, Guid, TimeCode>? AssetDropped;
 
     public TimelineDocument Document
     {
@@ -182,6 +187,39 @@ public sealed class TimelineControl : Control
             ScrollOffsetSeconds = Math.Max(0.0, ScrollOffsetSeconds + (deltaPixels / PixelsPerSecond));
             e.Handled = true;
         }
+    }
+
+    private void OnDragOver(object? sender, DragEventArgs e)
+    {
+        if (e.Data.Contains("NinjaVideo.AssetId"))
+        {
+            e.DragEffects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+    }
+
+    private void OnDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data.Get("NinjaVideo.AssetId") is string idStr && Guid.TryParse(idStr, out var assetId))
+        {
+            var pos = e.GetPosition(this);
+            var dropTime = XToQuantizedTime(pos.X);
+            var trackId = HitTestTrackId(pos.Y);
+            AssetDropped?.Invoke(assetId, trackId, dropTime);
+            e.Handled = true;
+        }
+    }
+
+    private Guid HitTestTrackId(double y)
+    {
+        double curY = RulerHeight;
+        foreach (var track in Document.Tracks)
+        {
+            if (y >= curY && y < curY + track.HeightPx)
+                return track.Id;
+            curY += track.HeightPx;
+        }
+        return Document.Tracks.FirstOrDefault()?.Id ?? Guid.Empty;
     }
 
     public override void Render(DrawingContext context)

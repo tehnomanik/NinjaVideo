@@ -46,6 +46,14 @@ public sealed class ProjectSession : IDisposable
         StateChanged?.Invoke();
     }
 
+    public void UpdateAssetRuntime(Guid assetId, Func<MediaAsset, MediaAsset> updater)
+    {
+        if (_stack.UpdateAssetInPlace(assetId, updater) is not null)
+        {
+            StateChanged?.Invoke();
+        }
+    }
+
     public OpenProjectResult OpenProject(string projectPath)
     {
         string full = Path.GetFullPath(projectPath);
