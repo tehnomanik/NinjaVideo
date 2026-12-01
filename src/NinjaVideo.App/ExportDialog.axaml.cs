@@ -1,0 +1,157 @@
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
+using NinjaVideo.Compositing;
+using NinjaVideo.Core;
+
+namespace NinjaVideo.App;
+
+public partial class ExportDialog : Window
+{
+    private readonly TimelineDocument _document;
+    private readonly string? _projectPath;
+    private readonly IReadOnlyList<ExportPreset> _presets;
+    private bool _userEditedDestination;
+    private bool _suppressTextChanged;
+
+    public ExportPreset? ChosenPreset { get; private set; }
+    public string ChosenDestinationPath { get; private set; } = string.Empty;
+
+    public ExportDialog(
+        TimelineDocument document,
+        string? projectPath,
+        IReadOnlyList<ExportPreset> presets)
+    {
+        InitializeComponent();
+        _document = document;
+        _projectPath = projectPath;
+        _presets = presets;
+
+        PresetComboBox.ItemsSource = presets.Select(p => p.PickerLabel).ToList();
+        PresetComboBox.SelectedIndex = 0;
+
+        var hdrAssets = ColorimetryHelper.FindHdrAssets(document);
+        if (hdrAssets.Count > 0)
+        {
+            HdrWarningBanner.IsVisible = true;
+            HdrWarningText.Text = $"HDR / BT.2020 media detected ({hdrAssets.Count} clip(s)): v1 converts HDR/BT.2020 sources to SDR BT.709.";
+        }
+
+        UpdateDestinationForPreset(presets[0]);
+        ValidateState();
+    }
+
+    public ExportDialog() : this(TimelineDocument.CreateDefault(), null, ExportPresets.BaseSoftwarePresets)
+    {
+    }
+
+    private ExportPreset CurrentPreset =>
+        PresetComboBox.SelectedIndex >= 0 && PresetComboBox.SelectedIndex < _presets.Count
+            ? _presets[PresetComboBox.SelectedIndex]
+            : _presets[0];
+
+    private void OnPresetSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (PresetComboBox.SelectedIndex < 0 || PresetComboBox.SelectedIndex >= _presets.Count) return;
+        if (!_userEditedDestination)
+            UpdateDestinationForPreset(CurrentPreset);
+        ValidateState();
+    }
+
+    private void OnDestinationTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_suppressTextChanged) return;
+        _userEditedDestination = true;
+        ValidateState();
+    }
+
+    private void OnOverwriteCheckedChanged(object? sender, RoutedEventArgs e) => ValidateState();
+
+    private void UpdateDestinationForPreset(ExportPreset preset)
+    {
+        _suppressTextChanged = true;
+        try
+        {
+            DestinationTextBox.Text = ExportFfmpegBuilder.BuildDefaultOutputPath(_projectPath, preset);
+        }
+        finally
+        {
+            _suppressTextChanged = false;
+        }
+    }
+
+    private async void OnBrowseClick(object? sender, RoutedEventArgs e)
+    {
+        string current = DestinationTextBox.Text ?? string.Empty;
+        string suggested = Path.GetFileName(current);
+        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "Choose Export Destination",
+            SuggestedFileName = string.IsNullOrWhiteSpace(suggested) ? "export.mp4" : suggested,
+            DefaultExtension = "mp4",
+            FileTypeChoices =
+            [
+                new FilePickerFileType("MP4 Video") { Patterns = ["*.mp4"] }
+            ]
+        });
+
+        if (file is null) return;
+        _suppressTextChanged = true;
+        try
+        {
+            DestinationTextBox.Text = file.Path.LocalPath;
+            _userEditedDestination = true;
+        }
+        finally
+        {
+            _suppressTextChanged = false;
+        }
+        ValidateState();
+    }
+
+    private void ValidateState()
+    {
+        var preset = CurrentPreset;
+        long estBytes = ExportFfmpegBuilder.EstimateRequiredBytes(_document, preset);
+        double durSec = _document.TotalDuration.Seconds;
+        long totalFrames = Math.Max(1L, _document.TotalDuration.TotalFrames(preset.Fps));
+        EstimateTextBlock.Text = $"Duration: {durSec:F1}s ({totalFrames} frames) · Estimated space needed: ~{estBytes / (1024.0 * 1024.0):F0} MB";
+
+        string dest = (DestinationTextBox.Text ?? string.Empty).Trim();
+        if (_document.Clips.IsDefaultOrEmpty)
+        {
+            ValidationBanner.IsVisible = true;
+            ValidationText.Text = "Timeline has no clips to export.";
+            OverwriteBanner.IsVisible = false;
+            StartExportButton.IsEnabled = false;
+            return;
+        }
+
+        var (ok, err) = ExportFfmpegBuilder.ValidateDestinationAndSpace(dest, estBytes);
+        if (!ok)
+        {
+            ValidationBanner.IsVisible = true;
+            ValidationText.Text = err ?? "Invalid export destination.";
+            OverwriteBanner.IsVisible = false;
+            StartExportButton.IsEnabled = false;
+            return;
+        }
+
+        ValidationBanner.IsVisible = false;
+        bool exists = File.Exists(dest);
+        OverwriteBanner.IsVisible = exists;
+        StartExportButton.IsEnabled = !exists || (OverwriteCheckBox.IsChecked == true);
+    }
+
+    private void OnCancelClick(object? sender, RoutedEventArgs e) => Close(false);
+
+    private void OnStartExportClick(object? sender, RoutedEventArgs e)
+    {
+        ValidateState();
+        if (!StartExportButton.IsEnabled) return;
+
+        ChosenPreset = CurrentPreset;
+        ChosenDestinationPath = (DestinationTextBox.Text ?? string.Empty).Trim();
+        Close(true);
+    }
+}

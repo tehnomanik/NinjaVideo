@@ -65,3 +65,16 @@ Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5
 | Handle validation, actionable rejection & cascade cleanup | Actionable handle shortage message; invalid transitions pruned on clip changes | **Pass** | Verified in `TransitionHandles_MissingHandleRejection_ProducesActionableMessages_AndPreservesReferentialIntegrity` + infinite handles for image clips |
 | Dual-partner prefetcher window across `[tw0 - 2s, tw1)` | Both `Left` and `Right` cached across cut with zero dropped frames | **Pass** | Verified in `PreviewFrameResolver_TransitionPrefetch_WarmsBothPartnersAcrossCut` |
 | Automated solution test suites (Release) | 100% passing | **65/65 tests passed** (`Core.Tests` 34/34, `GoldenTests` 9/9, `Media.Tests` 15/15, `Audio.Tests` 7/7) | Headless/null-device CI verification; interactive UI gestures & real audio-device playback require manual verification |
+
+## M5 — Export
+
+| Criterion / Check | Target | Measured | Notes |
+|---|---|---|---|
+| Cold start with M5 Export UI (`--smoke-startup`, Release) | < 1,500 ms | **1,467.7 ms** | Export worker/queue stay lazy until user starts an export (`Program.Main --export-worker`) |
+| 200-clip `TimelineControl` Skia render (`--bench-m3`, 1400×260) | ≤ 8.0 ms (≥ 60 fps sustained) | **3.44 ms avg (~291.0 fps), max 9.43 ms** (`frame=81`) | No regression (`CachedThumbnailCount=16/16`) |
+| Determinism & `-movflags +faststart` (`Export_Determinism_IdenticalFrameHashesAcrossRuns_AndFaststartMoovBeforeMdat`) | Identical pre-encode frame SHA-256 hashes; `moov` before `mdat` | **Pass** | Two independent `Light 720p30` exports produced identical frame hashes and valid `faststart` MP4 atoms |
+| Colorimetry (`BT.709`) & rotated portrait export (`ExportResolver_Bt709ColorFidelity_AndRotatedPortraitOrientation_MatchesProxy`) | No BT.601 color shift; display rotation matches CLI proxy | **Pass** | Verified vivid BT.709 RGB preservation and `90°`/`270°` corner parity vs baked CLI proxies |
+| Crash isolation, fast cancel & refusal (`ExportQueueService_HostileOriginalCrashIsolation_FastCancel_AndDestinationRefusal`) | Hostile input fails worker only; cancel < 1.5s; disk/permission refused cleanly | **Pass** | Corrupt original leaves app intact and next valid export succeeds; process-tree kill leaves zero partial files |
+| 10-min export pipe-deadlock soak (`--soak-export-10min`, `Light 720p30 (fast)`) | Complete 18,000-frame mux with live progress and no pipe hang | **49.23 s (365.6 fps, 290 progress events)** | Concurrent `stdout` (`-progress pipe:1`) & `stderr` async drains while writing BGRA stdin |
+| 4K throughput gate (`--bench-export-4k`, 120 frames 4K30 + `CrossFade` transition) | ≥ 0.5× realtime gate check | **Hardware `h264_nvenc`: 5.68 s (21.14 fps, 0.70×)** · **Software `libx264 CRF 18`: 6.52 s (18.40 fps, 0.61×)** | Both exceed `0.5×`; **`filter_complex` fast lane deferred** — v1 keeps single deterministic CPU `Compositor` across all presets |
+| Automated solution test suites (Release) | 100% passing | **69/69 tests passed** (`Core.Tests` 34/34, `GoldenTests` 13/13, `Media.Tests` 15/15, `Audio.Tests` 7/7) | VLC/QuickTime/browser manual playback & multi-machine cross-host hash comparison remain manual |

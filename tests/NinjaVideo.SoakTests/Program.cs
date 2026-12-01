@@ -19,6 +19,16 @@ internal static class Program
             return RunM3TimelineBenchmark();
         }
 
+        if (args.Length >= 1 && args[0] == "--bench-export-4k")
+        {
+            return Run4kExportGateBenchmark().GetAwaiter().GetResult();
+        }
+
+        if (args.Length >= 1 && args[0] == "--soak-export-10min")
+        {
+            return Run10MinExportPipeSoak().GetAwaiter().GetResult();
+        }
+
         if (args.Length >= 2 && args[0] == "--save-loop")
         {
             return RunSaveLoop(args[1]);
@@ -295,5 +305,121 @@ internal static class Program
         Console.WriteLine($"M3 Cache LRU verified: CachedThumbnailCount={mediaCache.CachedThumbnailCount}/{mediaCache.MaxThumbnails}");
 
         return avgMs <= 8.0 ? 0 : 1;
+    }
+
+    private static async Task<int> Run4kExportGateBenchmark()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "NinjaVideo4kGate", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var binaries = FfmpegLocator.Resolve();
+            string src4kA = Path.Combine(tempRoot, "4k_a.mp4");
+            string src4kB = Path.Combine(tempRoot, "4k_b.mp4");
+
+            await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+                ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=3", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", src4kA],
+                CancellationToken.None, TimeSpan.FromSeconds(45));
+            await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+                ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x1E64A8:s=3840x2160:r=30:d=3", "-f", "lavfi", "-i", "sine=f=550:r=48000:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", src4kB],
+                CancellationToken.None, TimeSpan.FromSeconds(45));
+
+            var ffprobe = new FfprobeService(binaries.FfprobePath);
+            var assetA = (await ffprobe.ProbeAsync(src4kA)).Asset;
+            var assetB = (await ffprobe.ProbeAsync(src4kB)).Asset;
+
+            var doc = TimelineDocument.CreateDefault() with { Settings = new ProjectSettings(Rational.Fps30, 3840, 2160, 48000) };
+            doc = new AddAssetCommand(assetA).Apply(doc);
+            doc = new AddAssetCommand(assetB).Apply(doc);
+            Guid v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+            var idA = Guid.NewGuid();
+            var idB = Guid.NewGuid();
+            doc = new AddClipCommand(new Clip(idA, assetA.Id, v1, TimeCode.Zero, TimeCode.FromSeconds(2), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+            doc = new AddClipCommand(new Clip(idB, assetB.Id, v1, TimeCode.FromSeconds(1), TimeCode.FromSeconds(2), TimeCode.FromSeconds(2), 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+            doc = new AddTransitionCommand(new Transition(Guid.NewGuid(), v1, idA, idB, TransitionType.CrossFade, TimeCode.FromSeconds(1))).Apply(doc);
+
+            string appRoot = Path.Combine(tempRoot, "appdata");
+            var hwProbe = new HardwareEncoderProbe(binaries.FfmpegPath);
+            var probe = await hwProbe.ProbeAsync();
+            var presets = ExportPresets.GetAvailablePresets(probe.Hardware)
+                .Where(p => p.Width == 3840)
+                .ToList();
+
+            foreach (var preset in presets)
+            {
+                string outMp4 = Path.Combine(tempRoot, $"out-{preset.Id}.mp4");
+                var sw = Stopwatch.StartNew();
+                int rc = await ExportWorkerRunner.ExecuteAsync(new ExportJobSpec(Guid.NewGuid(), doc, outMp4, appRoot, preset));
+                sw.Stop();
+                if (rc != 0 || !File.Exists(outMp4))
+                {
+                    Console.WriteLine($"4K Gate FAILED for {preset.DisplayName}");
+                    return 1;
+                }
+                double sec = sw.Elapsed.TotalSeconds;
+                double fps = 120.0 / sec; // 4 s * 30 fps = 120 frames
+                double rt = 4.0 / sec;
+                long sizeKb = new FileInfo(outMp4).Length / 1024;
+                Console.WriteLine($"4K Gate [{preset.DisplayName} | {preset.EncoderSummary}]: Frames=120, WallSec={sec:F2}s, EffFps={fps:F2}, Realtime={rt:F2}x, SizeKB={sizeKb}");
+            }
+            return 0;
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task<int> Run10MinExportPipeSoak()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "NinjaVideo10MinExport", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var binaries = FfmpegLocator.Resolve();
+            // Still-image timeline (10 minutes @ 30fps = 18,000 frames) + 10-min audio wav to stress 18,000 rawvideo frames & continuous -progress pipe:1 drain without deadlocking
+            string imgPath = Path.Combine(tempRoot, "bg.png");
+            await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+                ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x2B4C7E:s=1280x720", "-frames:v", "1", "-y", imgPath],
+                CancellationToken.None, TimeSpan.FromSeconds(15));
+
+            var ffprobe = new FfprobeService(binaries.FfprobePath);
+            var imgAsset = (await ffprobe.ProbeAsync(imgPath)).Asset;
+
+            var doc = TimelineDocument.CreateDefault();
+            doc = new AddAssetCommand(imgAsset).Apply(doc);
+            Guid v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+            doc = new AddClipCommand(new Clip(Guid.NewGuid(), imgAsset.Id, v1, TimeCode.Zero, TimeCode.FromSeconds(600), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+
+            var hwProbe = new HardwareEncoderProbe(binaries.FfmpegPath);
+            var probe = await hwProbe.ProbeAsync();
+            var preset = ExportPresets.GetAvailablePresets(probe.Hardware)
+                .First(p => p.Width == 1280);
+
+            string outMp4 = Path.Combine(tempRoot, "export_10min.mp4");
+            string appRoot = Path.Combine(tempRoot, "appdata");
+            int progressCount = 0;
+            var sw = Stopwatch.StartNew();
+            int rc = await ExportWorkerRunner.ExecuteAsync(
+                new ExportJobSpec(Guid.NewGuid(), doc, outMp4, appRoot, preset),
+                ev =>
+                {
+                    if (ev.Kind == "progress")
+                        Interlocked.Increment(ref progressCount);
+                });
+            sw.Stop();
+            if (rc != 0 || !File.Exists(outMp4))
+            {
+                Console.WriteLine("10-min pipe soak FAILED");
+                return 1;
+            }
+            long sizeMb = new FileInfo(outMp4).Length / (1024 * 1024);
+            Console.WriteLine($"10-min Export Pipe Soak [{preset.DisplayName}]: Frames=18000, ProgressEvents={progressCount}, WallSec={sw.Elapsed.TotalSeconds:F2}s, EffFps={18000.0 / sw.Elapsed.TotalSeconds:F1}, SizeMB={sizeMb}");
+            return progressCount > 0 ? 0 : 2;
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 }

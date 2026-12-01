@@ -1,0 +1,90 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NinjaVideo.App.ExportDialog"
+        Title="Export Video"
+        Width="560" Height="370"
+        CanResize="False"
+        WindowStartupLocation="CenterOwner"
+        Background="#191C22">
+  <StackPanel Margin="18" Spacing="12">
+    <TextBlock Text="EXPORT PROJECT" FontSize="11" FontWeight="SemiBold" Foreground="#8C96A8" />
+
+    <StackPanel Spacing="4">
+      <TextBlock Text="Preset" FontSize="12" Foreground="#B9C1CE" />
+      <ComboBox x:Name="PresetComboBox"
+                HorizontalAlignment="Stretch"
+                SelectionChanged="OnPresetSelectionChanged" />
+    </StackPanel>
+
+    <StackPanel Spacing="4">
+      <TextBlock Text="Destination" FontSize="12" Foreground="#B9C1CE" />
+      <Grid ColumnDefinitions="*,8,Auto">
+        <TextBox Grid.Column="0"
+                 x:Name="DestinationTextBox"
+                 TextChanged="OnDestinationTextChanged" />
+        <Button Grid.Column="2"
+                Content="Browse..."
+                Click="OnBrowseClick"
+                Classes="toolbar" />
+      </Grid>
+    </StackPanel>
+
+    <TextBlock x:Name="EstimateTextBlock"
+               FontSize="11"
+               Foreground="#9AA4B5"
+               TextWrapping="Wrap" />
+
+    <Border x:Name="HdrWarningBanner"
+            IsVisible="False"
+            Background="#3A2B18"
+            BorderBrush="#E2A43B"
+            BorderThickness="1"
+            CornerRadius="4"
+            Padding="10,7">
+      <TextBlock x:Name="HdrWarningText"
+                 FontSize="11"
+                 Foreground="#FFE0A3"
+                 TextWrapping="Wrap" />
+    </Border>
+
+    <Border x:Name="ValidationBanner"
+            IsVisible="False"
+            Background="#3A1E24"
+            BorderBrush="#C74E5B"
+            BorderThickness="1"
+            CornerRadius="4"
+            Padding="10,7">
+      <TextBlock x:Name="ValidationText"
+                 FontSize="11"
+                 Foreground="#FFC7CF"
+                 TextWrapping="Wrap" />
+    </Border>
+
+    <Border x:Name="OverwriteBanner"
+            IsVisible="False"
+            Background="#332818"
+            BorderBrush="#D9822B"
+            BorderThickness="1"
+            CornerRadius="4"
+            Padding="10,7">
+      <CheckBox x:Name="OverwriteCheckBox"
+                Content="Target file already exists — overwrite existing file"
+                Foreground="#FFD599"
+                FontSize="12"
+                IsCheckedChanged="OnOverwriteCheckedChanged" />
+    </Border>
+
+    <StackPanel Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="8"
+                Margin="0,8,0,0">
+      <Button Content="Cancel" Click="OnCancelClick" Classes="toolbar" />
+      <Button x:Name="StartExportButton"
+              Content="Start Export"
+              Click="OnStartExportClick"
+              Classes="toolbar"
+              Background="#244C80"
+              BorderBrush="#3B78C4" />
+    </StackPanel>
+  </StackPanel>
+</Window>

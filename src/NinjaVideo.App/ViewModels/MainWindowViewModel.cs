@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
@@ -240,6 +241,23 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     [ObservableProperty]
     private double _peakRightHeight = 2.0;
 
+    [ObservableProperty]
+    private bool _isExporting;
+
+    [ObservableProperty]
+    private double _exportProgressPercent;
+
+    [ObservableProperty]
+    private string _exportStatusText = string.Empty;
+
+    [ObservableProperty]
+    private bool _hasCompletedExportReveal;
+
+    [ObservableProperty]
+    private bool _hasToastRevealAction;
+
+    private string? _lastExportedPath;
+    private readonly ExportQueueService _exportQueue = new();
     private CancellationTokenSource? _toastCts;
 
     public ObservableCollection<TrackHeaderViewModel> TrackHeaders { get; } = new();
@@ -277,10 +295,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         {
             var asset = Document.Assets.FirstOrDefault(a => a.Id == job.AssetId);
             if (asset is not null)
+            {
                 TimelineMediaCache.InvalidateAsset(asset.Fingerprint);
+                if (ColorimetryHelper.IsHdrOrBt2020(asset))
+                    ShowToast($"HDR/BT.2020 detected in '{Path.GetFileName(asset.OriginalPath)}': converted as BT.709.");
+            }
             RefreshMediaBin();
             RefreshCacheUsageAsync();
         });
+
+        _exportQueue.ProgressUpdated += state => Dispatcher.UIThread.Post(() => ApplyExportProgress(state));
+        _exportQueue.ExportFinished += state => Dispatcher.UIThread.Post(() => ApplyExportFinished(state));
 
         if (playback is not null)
             AttachPlayback(playback);
@@ -1553,8 +1578,117 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         ScrollOffsetSeconds = 0.0;
     }
 
+    public string? CurrentProjectPath => _session.ProjectPath;
+
+    public async Task<IReadOnlyList<ExportPreset>> GetAvailableExportPresetsAsync()
+    {
+        HardwareEncoderProbeResult? hw = null;
+        if (_mediaService.HardwareProbe is not null)
+        {
+            try { hw = await _mediaService.HardwareProbe.ProbeAsync(); }
+            catch { hw = null; }
+        }
+        return ExportPresets.GetAvailablePresets(hw?.Hardware);
+    }
+
+    public void StartExport(ExportPreset preset, string destinationPath)
+    {
+        if (Document.Clips.IsDefaultOrEmpty)
+        {
+            ShowToast("Add at least one clip to export.");
+            return;
+        }
+
+        var hdrAssets = ColorimetryHelper.FindHdrAssets(Document);
+        if (hdrAssets.Count > 0)
+            ShowToast($"Exporting {hdrAssets.Count} HDR/BT.2020 source(s) as SDR BT.709.");
+
+        var spec = new ExportJobSpec(
+            Guid.NewGuid(),
+            Document,
+            destinationPath,
+            _mediaService.CachePaths.AppPaths.RootDir,
+            preset);
+
+        IsExporting = true;
+        ExportProgressPercent = 0;
+        ExportStatusText = _exportQueue.IsExporting
+            ? $"Queued export ({_exportQueue.QueuedCount + 1})..."
+            : $"Starting {preset.DisplayName}...";
+
+        _ = _exportQueue.EnqueueAsync(spec);
+    }
+
+    private void ApplyExportProgress(ExportProgressState state)
+    {
+        IsExporting = true;
+        ExportProgressPercent = state.ProgressPercent;
+        string etaStr = state.EtaSeconds > 0.5 ? $" · ETA {Math.Ceiling(state.EtaSeconds):0}s" : string.Empty;
+        string fpsStr = state.EncodeFps > 0.05 ? $" · {state.EncodeFps:F1} fps" : string.Empty;
+        string queueStr = _exportQueue.QueuedCount > 0 ? $" (+{_exportQueue.QueuedCount} queued)" : string.Empty;
+        ExportStatusText = $"Exporting {state.ProgressPercent}% ({state.Frame}/{state.TotalFrames}{fpsStr}{etaStr} · {state.ElapsedSeconds:F0}s){queueStr}";
+    }
+
+    private void ApplyExportFinished(ExportProgressState state)
+    {
+        IsExporting = _exportQueue.IsExporting;
+        if (state.IsCancelled)
+        {
+            StatusMessage = "Export cancelled";
+            ShowToast("Export cancelled");
+            return;
+        }
+
+        if (state.IsCompleted)
+        {
+            _lastExportedPath = state.DestinationPath;
+            HasCompletedExportReveal = true;
+            StatusMessage = $"Exported {Path.GetFileName(state.DestinationPath)} ({state.ElapsedSeconds:F1}s)";
+            ShowToast($"Export ready: {Path.GetFileName(state.DestinationPath)} ({state.ElapsedSeconds:F1}s)", allowReveal: true);
+            return;
+        }
+
+        string tail = string.IsNullOrWhiteSpace(state.StderrTail) ? string.Empty : $" — {state.StderrTail}";
+        StatusMessage = "Export failed";
+        ShowToast($"Export failed: {state.ErrorMessage}{tail}");
+    }
+
     [RelayCommand]
-    private void ExportPlaceholder() => ShowToast("Export pipeline activates in M5");
+    private void CancelExport()
+    {
+        _exportQueue.CancelCurrent();
+        StatusMessage = "Cancelling export...";
+    }
+
+    [RelayCommand]
+    private void RevealLastExport()
+    {
+        if (string.IsNullOrWhiteSpace(_lastExportedPath)) return;
+        try
+        {
+            string full = Path.GetFullPath(_lastExportedPath);
+            if (OperatingSystem.IsWindows())
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{full}\"") { UseShellExecute = true });
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                Process.Start(new ProcessStartInfo("open", $"-R \"{full}\"") { UseShellExecute = true });
+            }
+            else
+            {
+                string? dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrWhiteSpace(dir))
+                    Process.Start(new ProcessStartInfo("xdg-open", dir) { UseShellExecute = true });
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Cannot open folder: {ex.Message}");
+        }
+    }
+
+    public void DisposeExportQueue() => _exportQueue.Dispose();
 
     [RelayCommand]
     private void RestoreCrashRecovery()
@@ -1581,22 +1715,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         HasPendingRecovery = false;
     }
 
-    public void ShowToast(string message)
+    public void ShowToast(string message, bool allowReveal = false)
     {
         _toastCts?.Cancel();
         _toastCts = new CancellationTokenSource();
         var token = _toastCts.Token;
 
+        HasToastRevealAction = allowReveal && HasCompletedExportReveal;
         ToastMessage = message;
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(3200, token);
+                await Task.Delay(allowReveal ? 6500 : 3200, token);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (!token.IsCancellationRequested)
+                    {
+                        HasToastRevealAction = false;
                         ToastMessage = null;
+                    }
                 });
             }
             catch (OperationCanceledException)

@@ -136,7 +136,7 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case Key.E when ctrl:
-                ViewModel.ExportPlaceholderCommand.Execute(null);
+                _ = OpenExportDialogAsync();
                 e.Handled = true;
                 break;
             case Key.R when !ctrl:
@@ -313,6 +313,20 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(chosen))
         {
             ViewModel.SaveToPath(chosen);
+        }
+    }
+
+    private void OnExportClick(object? sender, RoutedEventArgs e) => _ = OpenExportDialogAsync();
+
+    private async Task OpenExportDialogAsync()
+    {
+        if (ViewModel is null) return;
+        var presets = await ViewModel.GetAvailableExportPresetsAsync();
+        var dlg = new ExportDialog(ViewModel.Document, ViewModel.CurrentProjectPath, presets);
+        bool confirmed = await dlg.ShowDialog<bool>(this);
+        if (confirmed && dlg.ChosenPreset is not null && !string.IsNullOrWhiteSpace(dlg.ChosenDestinationPath))
+        {
+            ViewModel.StartExport(dlg.ChosenPreset, dlg.ChosenDestinationPath);
         }
     }
 
@@ -549,6 +563,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ViewModel?.DisposeExportQueue();
         ViewModel?.TimelineMediaCache.Dispose();
         base.OnClosed(e);
     }

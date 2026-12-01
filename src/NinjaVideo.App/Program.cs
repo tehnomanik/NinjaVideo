@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia;
+using NinjaVideo.Compositing;
 
 namespace NinjaVideo.App;
 
@@ -10,8 +11,13 @@ internal static class Program
     public static string? SmokeOutputPath { get; private set; }
 
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+        if (args.Length >= 1 && args[0].Equals("--export-worker", StringComparison.OrdinalIgnoreCase))
+        {
+            return ExportWorkerRunner.RunFromArgsAsync(args).GetAwaiter().GetResult();
+        }
+
         foreach (string arg in args)
         {
             if (arg.Equals("--smoke-startup", StringComparison.OrdinalIgnoreCase))
@@ -38,6 +44,7 @@ internal static class Program
             watchdog.Start();
         }
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        return 0;
     }
 
     public static AppBuilder BuildAvaloniaApp()
