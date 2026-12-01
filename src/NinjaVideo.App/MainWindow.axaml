@@ -180,12 +180,20 @@
                     BorderThickness="1"
                     CornerRadius="4">
               <Grid>
-                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6">
+                <Image x:Name="PreviewImage"
+                       Source="{Binding PreviewBitmap}"
+                       Stretch="Uniform" />
+
+                <StackPanel IsVisible="{Binding !HasTimelineClips}"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center"
+                            Spacing="6"
+                            IsHitTestVisible="False">
                   <TextBlock Text="1920 × 1080 • 30 fps"
                              FontSize="13"
                              Foreground="#5A6373"
                              HorizontalAlignment="Center" />
-                  <TextBlock Text="Preview compositor ready (M2)"
+                  <TextBlock Text="Add clips to the timeline to preview"
                              FontSize="12"
                              Foreground="#434B59"
                              HorizontalAlignment="Center" />
@@ -198,8 +206,9 @@
                         BorderBrush="#343A46"
                         BorderThickness="1"
                         CornerRadius="4"
-                        Padding="8,3">
-                  <TextBlock Text="540p • 0 drops" FontSize="11" Foreground="#9AA4B5" />
+                        Padding="8,3"
+                        ToolTip.Tip="{Binding QualityTooltip}">
+                  <TextBlock Text="{Binding QualityChipText}" FontSize="11" Foreground="#9AA4B5" />
                 </Border>
               </Grid>
             </Border>
@@ -232,7 +241,12 @@
               <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="Vol" FontSize="11" Foreground="#8C96A8" VerticalAlignment="Center" />
                 <Slider Minimum="0" Maximum="1.5" Value="{Binding MasterVolume}" Width="88" VerticalAlignment="Center" />
-                <Border Width="28" Height="14" Background="#14161B" BorderBrush="#2C313C" BorderThickness="1" CornerRadius="2" ToolTip.Tip="Stereo peak meter (M2)" />
+                <Border Width="20" Height="22" Background="#14161B" BorderBrush="#2C313C" BorderThickness="1" CornerRadius="2" Padding="2" ToolTip.Tip="Stereo peak meter (30 dB range)">
+                  <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Bottom" HorizontalAlignment="Center">
+                    <Border Width="5" Height="{Binding PeakLeftHeight}" Background="#4CC38A" CornerRadius="1" VerticalAlignment="Bottom" />
+                    <Border Width="5" Height="{Binding PeakRightHeight}" Background="#4CC38A" CornerRadius="1" VerticalAlignment="Bottom" />
+                  </StackPanel>
+                </Border>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -352,7 +366,7 @@
           <TextBlock Text="{Binding ColdStartText}" FontSize="11" Foreground="#6E7787" />
         </StackPanel>
         <TextBlock DockPanel.Dock="Right"
-                   Text="M1 Media In • 540p Preview • 0 drops"
+                   Text="{Binding QualityChipText}"
                    FontSize="11"
                    Foreground="#7F8899" />
       </DockPanel>

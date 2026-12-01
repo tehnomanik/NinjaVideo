@@ -75,6 +75,9 @@ public sealed class TimelineControl : Control
     }
 
     public event Action<Guid, Guid, TimeCode>? AssetDropped;
+    public event Action? ScrubStarted;
+    public event Action<TimeCode>? Scrubbed;
+    public event Action? ScrubEnded;
 
     public TimelineDocument Document
     {
@@ -128,7 +131,10 @@ public sealed class TimelineControl : Control
         if (pt.Properties.IsLeftButtonPressed)
         {
             _scrubbing = true;
-            Playhead = XToQuantizedTime(pt.Position.X);
+            ScrubStarted?.Invoke();
+            var t = XToQuantizedTime(pt.Position.X);
+            Playhead = t;
+            Scrubbed?.Invoke(t);
             e.Pointer.Capture(this);
             e.Handled = true;
         }
@@ -149,7 +155,9 @@ public sealed class TimelineControl : Control
 
         if (_scrubbing)
         {
-            Playhead = XToQuantizedTime(pos.X);
+            var t = XToQuantizedTime(pos.X);
+            Playhead = t;
+            Scrubbed?.Invoke(t);
             e.Handled = true;
         }
     }
@@ -159,9 +167,12 @@ public sealed class TimelineControl : Control
         base.OnPointerReleased(e);
         if (_scrubbing || _panning)
         {
+            bool wasScrubbing = _scrubbing;
             _scrubbing = false;
             _panning = false;
             e.Pointer.Capture(null);
+            if (wasScrubbing)
+                ScrubEnded?.Invoke();
             e.Handled = true;
         }
     }

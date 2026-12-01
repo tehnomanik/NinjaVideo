@@ -2,8 +2,13 @@
   <PropertyGroup>
     <AssemblyName>NinjaVideo.Audio</AssemblyName>
     <RootNamespace>NinjaVideo.Audio</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\NinjaVideo.Core\NinjaVideo.Core.csproj" />
+    <ProjectReference Include="..\NinjaVideo.Media\NinjaVideo.Media.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\tools\miniaudio\win64\ninjavideo_audio.dll')">
+    <Content Include="..\..\tools\miniaudio\win64\ninjavideo_audio.dll" Link="tools\miniaudio\win64\ninjavideo_audio.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

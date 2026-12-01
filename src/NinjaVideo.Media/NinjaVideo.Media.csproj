@@ -2,7 +2,17 @@
   <PropertyGroup>
     <AssemblyName>NinjaVideo.Media</AssemblyName>
     <RootNamespace>NinjaVideo.Media</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Sdcb.FFmpeg" Version="7.0.0" />
+    <PackageReference Include="Sdcb.FFmpeg.runtime.windows-x64" Version="7.1.0" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="NinjaVideo.Media.Tests" />
+    <InternalsVisibleTo Include="NinjaVideo.GoldenTests" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\NinjaVideo.Core\NinjaVideo.Core.csproj" />
   </ItemGroup>

@@ -5,6 +5,8 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using NinjaVideo.App.ViewModels;
+using NinjaVideo.Audio;
+using NinjaVideo.Compositing;
 using NinjaVideo.Core;
 using NinjaVideo.Media;
 
@@ -15,6 +17,12 @@ public partial class App : Application
     private ProjectSession? _session;
     private CrashRecoveryService? _crashService;
     private MediaImportService? _mediaService;
+    private MiniaudioOutput? _audioOutput;
+    private AudioReaderCache? _audioReaders;
+    private AudioFeeder? _audioFeeder;
+    private GlobalFramePool? _framePool;
+    private PreviewFrameResolver? _frameResolver;
+    private PlaybackController? _playback;
     private bool _handlingCrash;
 
     public override void Initialize()
@@ -39,12 +47,10 @@ public partial class App : Application
                     Dispatcher.UIThread.Post(action);
             });
 
-        WireGlobalExceptionHandlers();
-
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var pendingRecovery = _crashService.CheckPendingRecovery();
-            var vm = new MainWindowViewModel(_session, _crashService, _mediaService, pendingRecovery);
+            var vm = new MainWindowViewModel(_session, _crashService, _mediaService, playback: null, pendingRecovery);
             var mainWindow = new MainWindow
             {
                 DataContext = vm
@@ -62,18 +68,60 @@ public partial class App : Application
                         File.WriteAllText(Program.SmokeOutputPath, $"{elapsedMs:F1} ms");
                     }
                     Dispatcher.UIThread.Post(() => desktop.Shutdown(0));
+                    return;
                 }
+
+                // Initialize audio/compositor playback engine off the cold-start critical path
+                _ = Task.Run(() =>
+                {
+                    InitializePlaybackEngine();
+                    if (_playback is not null)
+                    {
+                        Dispatcher.UIThread.Post(() => vm.AttachPlayback(_playback));
+                    }
+                });
             };
 
             desktop.MainWindow = mainWindow;
             desktop.ShutdownRequested += (_, _) =>
             {
+                _playback?.Dispose();
+                _frameResolver?.Dispose();
+                _framePool?.Dispose();
+                _audioFeeder?.Dispose();
+                _audioReaders?.Dispose();
+                _audioOutput?.Dispose();
                 _mediaService?.Dispose();
                 _session?.Dispose();
             };
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private void InitializePlaybackEngine()
+    {
+        if (_session is null || _mediaService is null) return;
+        _audioOutput = new MiniaudioOutput(useNullDevice: false);
+        var clock = new MasterClock(_audioOutput);
+        _audioReaders = new AudioReaderCache(_mediaService.CachePaths);
+        var mixer = new AudioMixer(_audioReaders);
+        _audioFeeder = new AudioFeeder(_audioOutput, mixer, () => _session.PublishedSnapshot);
+        _audioOutput.CalibrateLatency();
+
+        _framePool = new GlobalFramePool();
+        _frameResolver = new PreviewFrameResolver(
+            _framePool,
+            _mediaService.CachePaths,
+            id => _mediaService.GetDecoderGeneration(id));
+        var compositor = new Compositor();
+        _playback = new PlaybackController(
+            _audioOutput,
+            clock,
+            _audioFeeder,
+            _frameResolver,
+            compositor,
+            () => _session.PublishedSnapshot);
     }
 
     private void WireGlobalExceptionHandlers()

@@ -1,11 +1,16 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using Avalonia;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using NinjaVideo.Audio;
+using NinjaVideo.Compositing;
 using NinjaVideo.Core;
 using NinjaVideo.Media;
+using SkiaSharp;
 
 namespace NinjaVideo.App.ViewModels;
 
@@ -119,11 +124,16 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private readonly ProjectSession _session;
     private readonly CrashRecoveryService _crashRecovery;
     private readonly MediaImportService _mediaService;
+    private PlaybackController? _playback;
     private readonly ConcurrentDictionary<string, Bitmap?> _thumbCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _thumbLoading = new(StringComparer.OrdinalIgnoreCase);
 
     private CrashRecoveryInfo? _pendingRecovery;
     private IReadOnlyList<MissingOrChangedAsset> _missingAssets = Array.Empty<MissingOrChangedAsset>();
+    private bool _updatingPlayheadFromEngine;
+    private int _uiBlitPending;
+    private int _telemetryDispatchPending;
+    private PlaybackTelemetry? _pendingTelemetry;
 
     [ObservableProperty]
     private TimelineDocument _document;
@@ -182,6 +192,21 @@ public sealed partial class MainWindowViewModel : ObservableObject
     [ObservableProperty]
     private string _cacheUsageText = "0 B";
 
+    [ObservableProperty]
+    private WriteableBitmap? _previewBitmap;
+
+    [ObservableProperty]
+    private string _qualityChipText = "540p • 0 drops";
+
+    [ObservableProperty]
+    private string _qualityTooltip = "Full 540p • 0 audio drops • 0.0 ms drift";
+
+    [ObservableProperty]
+    private double _peakLeftHeight = 2.0;
+
+    [ObservableProperty]
+    private double _peakRightHeight = 2.0;
+
     private CancellationTokenSource? _toastCts;
 
     public ObservableCollection<TrackHeaderViewModel> TrackHeaders { get; } = new();
@@ -193,6 +218,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         ProjectSession session,
         CrashRecoveryService crashRecovery,
         MediaImportService mediaService,
+        PlaybackController? playback = null,
         CrashRecoveryInfo? pendingRecovery = null)
     {
         _session = session;
@@ -210,11 +236,15 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _mediaService.SetTimelineRelevanceSelector(ComputeTimelineRelevanceOrder);
         _mediaService.Notification += msg => Dispatcher.UIThread.Post(() => ShowToast(msg));
         _mediaService.PendingImportsChanged += () => Dispatcher.UIThread.Post(RefreshMediaBin);
+        _mediaService.DecoderGenerationBumped += (_, _) => _playback?.NotifySnapshotChanged();
         _mediaService.JobFarm.JobCompleted += _ => Dispatcher.UIThread.Post(() =>
         {
             RefreshMediaBin();
             RefreshCacheUsageAsync();
         });
+
+        if (playback is not null)
+            AttachPlayback(playback);
 
         _session.StateChanged += OnSessionStateChanged;
         _session.Autosave.Autosaved += _ =>
@@ -223,6 +253,29 @@ public sealed partial class MainWindowViewModel : ObservableObject
         RebuildTrackHeaders();
         RefreshMediaBin();
         RefreshCacheUsageAsync();
+    }
+
+    public void AttachPlayback(PlaybackController playback)
+    {
+        _playback = playback;
+        _playback.SetMasterVolume((float)MasterVolume);
+        _playback.Seek(Playhead);
+        _playback.FrameReady += _ =>
+        {
+            if (Interlocked.Exchange(ref _uiBlitPending, 1) == 0)
+            {
+                Dispatcher.UIThread.Post(BlitLatestPreviewFrame, DispatcherPriority.Render);
+            }
+        };
+        _playback.TelemetryUpdated += t =>
+        {
+            Volatile.Write(ref _pendingTelemetry, t);
+            if (Interlocked.Exchange(ref _telemetryDispatchPending, 1) == 0)
+            {
+                Dispatcher.UIThread.Post(FlushTelemetry, DispatcherPriority.Background);
+            }
+        };
+        _playback.NotifySnapshotChanged();
     }
 
     public string WindowTitle
@@ -239,6 +292,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public bool HasBinItems => MediaBinItems.Count > 0;
     public bool IsBinEmpty => MediaBinItems.Count == 0 && string.IsNullOrWhiteSpace(BinSearchText);
+    public bool HasTimelineClips => Document.Clips.Length > 0;
     public string PlayheadTimecode => Playhead.ToTimecodeString(Document.Settings.Fps);
     public string PlayheadFramesText => $"Frame {Playhead.TotalFrames(Document.Settings.Fps)}";
     public string ProjectFpsText => $"{Document.Settings.Fps.ToDouble():0.##} fps";
@@ -256,6 +310,15 @@ public sealed partial class MainWindowViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(PlayheadTimecode));
         OnPropertyChanged(nameof(PlayheadFramesText));
+        if (!_updatingPlayheadFromEngine && _playback?.State == PlaybackState.Paused)
+        {
+            _playback.Seek(value);
+        }
+    }
+
+    partial void OnMasterVolumeChanged(double value)
+    {
+        _playback?.SetMasterVolume((float)value);
     }
 
     partial void OnColdStartMsChanged(double value) => OnPropertyChanged(nameof(ColdStartText));
@@ -265,9 +328,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private void OnSessionStateChanged()
     {
         Document = _session.Document;
+        _playback?.NotifySnapshotChanged();
         RebuildTrackHeaders();
         RefreshMediaBin();
         NotifyCalculatedProperties();
+        OnPropertyChanged(nameof(HasTimelineClips));
     }
 
     private void NotifyCalculatedProperties()
@@ -631,23 +696,106 @@ public sealed partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void TogglePlayPause()
     {
-        IsPlaying = !IsPlaying;
-        if (IsPlaying)
-            ShowToast("Playback engine activates in M2");
+        if (_playback is null) return;
+        _playback.TogglePlayPause();
+        IsPlaying = _playback.State == PlaybackState.Playing;
     }
 
     [RelayCommand]
     private void StepFrame(int deltaFrames)
     {
         var step = TimeCode.FromFrames(deltaFrames, Document.Settings.Fps);
-        Playhead = TimeCode.Max(TimeCode.Zero, Playhead + step);
+        var next = TimeCode.Max(TimeCode.Zero, Playhead + step);
+        Playhead = next;
+        _playback?.Seek(next);
     }
 
     [RelayCommand]
-    private void SeekStart() => Playhead = TimeCode.Zero;
+    private void SeekStart()
+    {
+        Playhead = TimeCode.Zero;
+        _playback?.Seek(TimeCode.Zero);
+    }
 
     [RelayCommand]
-    private void SeekEnd() => Playhead = Document.TotalDuration;
+    private void SeekEnd()
+    {
+        var end = Document.TotalDuration;
+        Playhead = end;
+        _playback?.Seek(end);
+    }
+
+    public void BeginScrub() => _playback?.BeginScrub();
+    public void ScrubTo(TimeCode t) => _playback?.ScrubTo(t);
+    public void EndScrub() => _playback?.EndScrub();
+
+    public event Action? PreviewFrameInvalidated;
+
+    private unsafe void BlitLatestPreviewFrame()
+    {
+        Interlocked.Exchange(ref _uiBlitPending, 0);
+        if (_playback is null) return;
+        _playback.WithFrontBitmap(src =>
+        {
+            if (src.Width <= 0 || src.Height <= 0) return;
+            if (PreviewBitmap is null || PreviewBitmap.PixelSize.Width != src.Width || PreviewBitmap.PixelSize.Height != src.Height)
+            {
+                PreviewBitmap = new WriteableBitmap(
+                    new PixelSize(src.Width, src.Height),
+                    new Vector(96, 96),
+                    PixelFormat.Bgra8888,
+                    AlphaFormat.Premul);
+            }
+
+            using var locked = PreviewBitmap.Lock();
+            IntPtr srcPtr = src.GetPixels();
+            IntPtr dstPtr = locked.Address;
+            int copyBytes = Math.Min(src.RowBytes, locked.RowBytes);
+            for (int y = 0; y < src.Height; y++)
+            {
+                Buffer.MemoryCopy(
+                    (void*)(srcPtr + y * src.RowBytes),
+                    (void*)(dstPtr + y * locked.RowBytes),
+                    locked.RowBytes,
+                    copyBytes);
+            }
+        });
+        PreviewFrameInvalidated?.Invoke();
+    }
+
+    private void FlushTelemetry()
+    {
+        Interlocked.Exchange(ref _telemetryDispatchPending, 0);
+        var t = Interlocked.Exchange(ref _pendingTelemetry, null);
+        if (t is not null)
+            ApplyTelemetry(t);
+    }
+
+    private void ApplyTelemetry(PlaybackTelemetry t)
+    {
+        IsPlaying = t.State == PlaybackState.Playing;
+        if (t.State == PlaybackState.Playing)
+        {
+            _updatingPlayheadFromEngine = true;
+            try { Playhead = t.Playhead; }
+            finally { _updatingPlayheadFromEngine = false; }
+        }
+
+        QualityChipText = $"{t.PreviewHeight}p • {t.DroppedVideoFrames} drops";
+        QualityTooltip = $"{t.LadderDescription} • Render {t.LastRenderMs:F1} ms • Drift {t.AvDriftMs:+0.0;-0.0;0.0} ms • Audio drops {t.AudioDropouts}";
+
+        // Map stereo peak (30 dB range: -30 dB .. 0 dB) to bar height 2..20 px
+        PeakLeftHeight = MapPeakToPixels(t.PeakLeft);
+        PeakRightHeight = MapPeakToPixels(t.PeakRight);
+    }
+
+    private static double MapPeakToPixels(float linear)
+    {
+        if (linear <= 0.0001f) return 2.0;
+        double db = 20.0 * Math.Log10(linear);
+        double norm = Math.Clamp((db + 30.0) / 30.0, 0.0, 1.0);
+        return 2.0 + norm * 18.0;
+    }
 
     [RelayCommand]
     private void ZoomIn() => PixelsPerFrame = Math.Clamp(PixelsPerFrame * 1.25, 0.02, 8.0);

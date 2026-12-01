@@ -484,4 +484,54 @@ public class MediaPipelineTests : IDisposable
         Assert.True(File.Exists(Path.Combine(thumbsDir, ".complete")));
         Assert.True(File.Exists(cachePaths.GetThumbPath(cacheId, 2)));
     }
+
+    [Fact]
+    public async Task GlobalFramePool_ConcurrentDecoderAndEviction_NeverDeadlocks()
+    {
+        // Tight 16 MB pool budget with 48-frame decoders (960x540 BGRA = ~2.07 MB/frame) forces heavy eviction every rent.
+        using var pool = new GlobalFramePool(16L * 1024 * 1024);
+        using var decA = new ClipDecoder(Guid.NewGuid(), pool, () => null, () => 0);
+        using var decB = new ClipDecoder(Guid.NewGuid(), pool, () => null, () => 0);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+
+        // Thread 1: decoder cache lock -> pool TouchCachedFrame / InsertIntoCache
+        var t1 = Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 600 && !cts.IsCancellationRequested; i++)
+                {
+                    var buf = pool.Rent(960, 540, i * 0.033, 0.033, 1);
+                    decA.InsertIntoCache(buf);
+                    var got = decA.TryGetFrame(i * 0.033, allowStale: true, out _);
+                    got?.Release();
+                }
+            }
+            catch (Exception ex) { exceptions.Add(ex); }
+        });
+
+        // Thread 2: pool Rent/Evict -> decoder EvictSpecificBuffer + concurrent TryGetFrame
+        var t2 = Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 600 && !cts.IsCancellationRequested; i++)
+                {
+                    var buf = pool.Rent(960, 540, i * 0.033, 0.033, 1);
+                    decB.InsertIntoCache(buf);
+                    var gotA = decA.TryGetFrame(i * 0.033, allowStale: true, out _);
+                    gotA?.Release();
+                    var gotB = decB.TryGetFrame(i * 0.033, allowStale: true, out _);
+                    gotB?.Release();
+                }
+            }
+            catch (Exception ex) { exceptions.Add(ex); }
+        });
+
+        await Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(exceptions);
+        Assert.True(pool.LiveBytes <= pool.BudgetBytes, $"Pool live bytes ({pool.LiveBytes}) exceeded budget ({pool.BudgetBytes}).");
+    }
 }

@@ -1,4 +1,9 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using NinjaVideo.Audio;
+using NinjaVideo.Compositing;
 using NinjaVideo.Core;
+using NinjaVideo.Media;
 
 namespace NinjaVideo.SoakTests;
 
@@ -11,8 +16,117 @@ internal static class Program
             return RunSaveLoop(args[1]);
         }
 
-        Console.WriteLine($"NinjaVideo SoakTests harness (M0 scaffold) — Flicks/s={TimeCode.FlicksPerSecond}");
+        if (args.Length >= 1 && args[0].StartsWith("--soak-seconds=", StringComparison.OrdinalIgnoreCase))
+        {
+            int seconds = int.Parse(args[0]["--soak-seconds=".Length..]);
+            return RunPlaybackSoak(seconds);
+        }
+
+        Console.WriteLine($"NinjaVideo SoakTests harness — use --soak-seconds=N or --save-loop <path>");
         return 0;
+    }
+
+    private static int RunPlaybackSoak(int durationSeconds)
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "NinjaVideoSoak", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var paths = new AppDataPaths(tempRoot);
+            paths.EnsureDirectoriesExist();
+            var cachePaths = new MediaCachePaths(paths);
+
+            string dummyAudio = Path.Combine(tempRoot, "tone.wav");
+            File.WriteAllBytes(dummyAudio, [1, 2, 3]);
+            string fp = AssetFingerprint.ComputeFingerprint(dummyAudio);
+            WriteSineWav(cachePaths.GetAudioCachePath(AssetFingerprint.GetCacheId(fp)), 48000, 2, 20.0, 440.0);
+
+            var asset = new MediaAsset(
+                Guid.NewGuid(), MediaKind.Audio, dummyAudio, fp,
+                TimeCode.FromSeconds(20), Rational.Fps30, 0, 0, 0, "bt709", HasAudio: true);
+
+            var doc = TimelineDocument.CreateDefault();
+            doc = new AddAssetCommand(asset).Apply(doc);
+            Guid a1 = doc.Tracks.First(t => t.Kind == TrackKind.Audio).Id;
+            doc = new AddClipCommand(new Clip(
+                Guid.NewGuid(), asset.Id, a1, TimeCode.Zero, TimeCode.FromSeconds(20),
+                TimeCode.Zero, 0.8, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+
+            var snap = new TimelineSnapshot(1, doc);
+            using var output = new MiniaudioOutput(useNullDevice: true);
+            var clock = new MasterClock(output);
+            using var readers = new AudioReaderCache(cachePaths);
+            var mixer = new AudioMixer(readers);
+            using var feeder = new AudioFeeder(output, mixer, () => snap);
+            using var pool = new GlobalFramePool();
+            using var resolver = new PreviewFrameResolver(pool, cachePaths);
+            var compositor = new Compositor();
+            using var controller = new PlaybackController(output, clock, feeder, resolver, compositor, () => snap);
+
+            controller.Play();
+            Thread.Sleep(50);
+
+            long initialGen2 = GC.CollectionCount(2);
+            long initialMem = GC.GetTotalMemory(true);
+            float[] period = new float[480 * 2];
+            var sw = Stopwatch.StartNew();
+
+            while (sw.Elapsed.TotalSeconds < durationSeconds)
+            {
+                output.PumpFrames(480, period);
+                if (clock.NowSeconds >= 18.0)
+                    controller.Seek(TimeCode.Zero);
+                Thread.Sleep(10);
+            }
+
+            long finalGen2 = GC.CollectionCount(2);
+            long finalMem = GC.GetTotalMemory(true);
+
+            Console.WriteLine($"Soak {durationSeconds}s: AudioDrops={output.AudioDropouts}, VideoDrops={controller.DroppedVideoFrames}, DriftMs={controller.LastAvDriftMs:F2}, Gen2Delta={finalGen2 - initialGen2}, MemDeltaKB={(finalMem - initialMem) / 1024}");
+            return output.AudioDropouts == 0 ? 0 : 1;
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void WriteSineWav(string path, int sampleRate, int channels, double durationSeconds, double frequencyHz)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        int totalFrames = (int)(sampleRate * durationSeconds);
+        int dataBytes = totalFrames * channels * 2;
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        Span<byte> hdr = stackalloc byte[44];
+        "RIFF"u8.CopyTo(hdr[0..4]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[4..8], 36 + dataBytes);
+        "WAVE"u8.CopyTo(hdr[8..12]);
+        "fmt "u8.CopyTo(hdr[12..16]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[16..20], 16);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[20..22], 1);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[22..24], (short)channels);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[24..28], sampleRate);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[28..32], sampleRate * channels * 2);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[32..34], (short)(channels * 2));
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[34..36], 16);
+        "data"u8.CopyTo(hdr[36..40]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[40..44], dataBytes);
+        fs.Write(hdr);
+
+        byte[] buf = new byte[4096 * channels * 2];
+        int frame = 0;
+        while (frame < totalFrames)
+        {
+            int batch = Math.Min(4096, totalFrames - frame);
+            for (int i = 0; i < batch; i++)
+            {
+                short s = (short)(Math.Sin(2.0 * Math.PI * frequencyHz * (frame + i) / sampleRate) * 16000);
+                for (int c = 0; c < channels; c++)
+                    BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan((i * channels + c) * 2, 2), s);
+            }
+            fs.Write(buf, 0, batch * channels * 2);
+            frame += batch;
+        }
     }
 
     private static int RunSaveLoop(string projectPath)

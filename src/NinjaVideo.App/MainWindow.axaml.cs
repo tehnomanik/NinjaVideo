@@ -28,6 +28,16 @@ public partial class MainWindow : Window
             if (ViewModel is not null && e.NewSize.Width > 0)
                 ViewModel.TimelineViewportWidth = e.NewSize.Width;
         };
+
+        Timeline.ScrubStarted += () => ViewModel?.BeginScrub();
+        Timeline.Scrubbed += t => ViewModel?.ScrubTo(t);
+        Timeline.ScrubEnded += () => ViewModel?.EndScrub();
+
+        DataContextChanged += (_, _) =>
+        {
+            if (ViewModel is not null)
+                ViewModel.PreviewFrameInvalidated += () => PreviewImage.InvalidateVisual();
+        };
     }
 
     private MainWindowViewModel? ViewModel => DataContext as MainWindowViewModel;

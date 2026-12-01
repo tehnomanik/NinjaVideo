@@ -28,3 +28,15 @@ Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5
 - **Hostile corpus (`FfprobeTests.HostileCorpus_NeverCrashesOrHangs_QuarantinesAllInvalidFiles`)**: zero-byte, text-as-mp4, header-only MP4, and random-garbage MKV all quarantine cleanly with stderr summaries without entering `TimelineDocument` or crashing/hanging.
 - **Two-phase proxy + derived caches (`ImportPipeline_GeneratesHeadProxyFullProxyAudioWaveThumbs_AndMapsThumbTimesAccurately`)**: 18 s 720p video with 440 Hz audio generates `proxy-head.mkv` (15 s), `proxy.mkv`, `audio.wav` (48 kHz stereo `pcm_s16le`, mmapped via `AudioWaveReader`), `wave.bin` (`NVWV` 8 kHz / 1000 buckets/s), and `thumbs/%06d.jpg` + `.complete` marker in ~2–3 s total.
 - **UI responsiveness during import (criterion 10)**: all `ffprobe`, transcode, audio, waveform, and thumbnail jobs execute in background `JobFarm` subprocesses (`<= 2` transcodes, `<= 2` light jobs), leaving the UI dispatcher unblocked (manual interactive 55+ fps check pending human run).
+
+## M2 — Playback Core
+
+| Criterion / Check | Target | Measured | Notes |
+|---|---|---|---|
+| Cold start with deferred M2 engine init (`--smoke-startup`, Release) | < 1,500 ms | **1,435.1 ms** | Measured after final M2 deadlock/underrun fixes |
+| `AudioMixer.Mix(..., MixMode.Realtime)` heap allocations | 0 B/block | **0 B** across 100 consecutive blocks | Verified by `AudioMixer_RealtimeMode_AllocatesZeroBytesPerBlock` |
+| Forced Gen2/LOH GC storm during playback | 0 audio dropouts | **0 dropouts** (150 periods, 120 KB LOH + Gen2 compaction per period) | Verified by `GcStormTest_ForcedGen2AndLohAllocations_ProducesZeroAudioDropouts` |
+| Standby-ring swap latency & monotonic indices | ≤ 100 ms, 0 dropouts | **≤ 100 ms**, 0 dropouts | Verified by `StandbyRingSwap_EditsBecomeAudibleWithin100ms_WithoutRewindingIndices` and `Underrun_FollowedBySnapshotEdit_SwapAppliesAndAudioResumesWithoutClockFreeze` |
+| 60 Hz rapid-edit burst (5 s, 300 edits) | Reuse handshake holds, coalesced | **0 dropouts**, swaps coalesced | Verified by `RapidEditBurst_60HzSnapshotChangesFor5Seconds_HoldsReuseHandshakeAndCoalesces` |
+| Head→full proxy handoff past 15 s | Seamless reopen, no EOF drop | **Pass** (reopens `proxy.mkv` at 16.5 s) | Verified by `ClipDecoder_HeadToFullProxyHandoff_ContinuesSeamlesslyPast15Seconds` |
+| Headless playback soak (`NinjaVideo.SoakTests --soak-seconds=5`) | 0 audio drops, ≤ 5 video drops, \|drift\| ≤ 10 ms | **0 audio drops, 0 video drops, 0.00 ms drift, +3 KB MemDelta** | Null-device pure-C callback soak; 10-min/30-min real-device runs require interactive/audio-device environment |

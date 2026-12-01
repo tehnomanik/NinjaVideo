@@ -25,6 +25,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NinjaVideo.SoakTests", "tes
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NinjaVideo.Media.Tests", "tests\NinjaVideo.Media.Tests\NinjaVideo.Media.Tests.csproj", "{BC0AAA46-2F5D-4C18-9941-104A08122D81}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NinjaVideo.Audio.Tests", "tests\NinjaVideo.Audio.Tests\NinjaVideo.Audio.Tests.csproj", "{31B98D62-8E73-4BEA-886D-90F28365A79C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -143,6 +145,18 @@ Global
 		{BC0AAA46-2F5D-4C18-9941-104A08122D81}.Release|x64.Build.0 = Release|Any CPU
 		{BC0AAA46-2F5D-4C18-9941-104A08122D81}.Release|x86.ActiveCfg = Release|Any CPU
 		{BC0AAA46-2F5D-4C18-9941-104A08122D81}.Release|x86.Build.0 = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|x64.Build.0 = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Debug|x86.Build.0 = Debug|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|x64.ActiveCfg = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|x64.Build.0 = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|x86.ActiveCfg = Release|Any CPU
+		{31B98D62-8E73-4BEA-886D-90F28365A79C}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -157,5 +171,6 @@ Global
 		{1DC41B8D-5DA6-4238-A613-0A29BAB181C0} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{8CD4F80A-059A-4068-AF5D-478606460B8A} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{BC0AAA46-2F5D-4C18-9941-104A08122D81} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{31B98D62-8E73-4BEA-886D-90F28365A79C} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal
