@@ -11,24 +11,45 @@ public partial class ExportDialog : Window
     private readonly TimelineDocument _document;
     private readonly string? _projectPath;
     private readonly IReadOnlyList<ExportPreset> _presets;
+    private readonly TimeCode? _inPoint;
+    private readonly TimeCode? _outPoint;
     private bool _userEditedDestination;
     private bool _suppressTextChanged;
 
     public ExportPreset? ChosenPreset { get; private set; }
     public string ChosenDestinationPath { get; private set; } = string.Empty;
+    public TimeCode? ChosenRangeStart { get; private set; }
+    public TimeCode? ChosenRangeEnd { get; private set; }
 
     public ExportDialog(
         TimelineDocument document,
         string? projectPath,
-        IReadOnlyList<ExportPreset> presets)
+        IReadOnlyList<ExportPreset> presets,
+        TimeCode? inPoint = null,
+        TimeCode? outPoint = null)
     {
         InitializeComponent();
         _document = document;
         _projectPath = projectPath;
         _presets = presets;
+        _inPoint = inPoint;
+        _outPoint = outPoint;
 
         PresetComboBox.ItemsSource = presets.Select(p => p.PickerLabel).ToList();
         PresetComboBox.SelectedIndex = 0;
+
+        if (_inPoint.HasValue || _outPoint.HasValue)
+        {
+            var r0 = TimeCode.Clamp(_inPoint ?? TimeCode.Zero, TimeCode.Zero, document.TotalDuration);
+            var r1 = TimeCode.Clamp(_outPoint ?? document.TotalDuration, r0, document.TotalDuration);
+            if (r1 > r0)
+            {
+                RangeOnlyCheckBox.IsVisible = true;
+                RangeOnlyCheckBox.IsChecked = true;
+                var fps = document.Settings.Fps;
+                RangeOnlyCheckBox.Content = $"Export In/Out range only ({r0.ToTimecodeString(fps)} → {r1.ToTimecodeString(fps)})";
+            }
+        }
 
         var hdrAssets = ColorimetryHelper.FindHdrAssets(document);
         if (hdrAssets.Count > 0)
@@ -66,6 +87,8 @@ public partial class ExportDialog : Window
     }
 
     private void OnOverwriteCheckedChanged(object? sender, RoutedEventArgs e) => ValidateState();
+
+    private void OnRangeCheckedChanged(object? sender, RoutedEventArgs e) => ValidateState();
 
     private void UpdateDestinationForPreset(ExportPreset preset)
     {
@@ -109,12 +132,25 @@ public partial class ExportDialog : Window
         ValidateState();
     }
 
+    private (TimeCode? Start, TimeCode? End, TimeCode EffectiveDuration) GetEffectiveRange()
+    {
+        if (RangeOnlyCheckBox.IsVisible && RangeOnlyCheckBox.IsChecked == true)
+        {
+            var r0 = TimeCode.Clamp(_inPoint ?? TimeCode.Zero, TimeCode.Zero, _document.TotalDuration);
+            var r1 = TimeCode.Clamp(_outPoint ?? _document.TotalDuration, r0, _document.TotalDuration);
+            if (r1 > r0)
+                return (r0, r1, r1 - r0);
+        }
+        return (null, null, _document.TotalDuration);
+    }
+
     private void ValidateState()
     {
         var preset = CurrentPreset;
-        long estBytes = ExportFfmpegBuilder.EstimateRequiredBytes(_document, preset);
-        double durSec = _document.TotalDuration.Seconds;
-        long totalFrames = Math.Max(1L, _document.TotalDuration.TotalFrames(preset.Fps));
+        var (_, _, effDur) = GetEffectiveRange();
+        long estBytes = ExportFfmpegBuilder.EstimateRequiredBytes(_document, preset, effDur.Seconds);
+        double durSec = effDur.Seconds;
+        long totalFrames = Math.Max(1L, effDur.TotalFrames(preset.Fps));
         EstimateTextBlock.Text = $"Duration: {durSec:F1}s ({totalFrames} frames) · Estimated space needed: ~{estBytes / (1024.0 * 1024.0):F0} MB";
 
         string dest = (DestinationTextBox.Text ?? string.Empty).Trim();
@@ -152,6 +188,9 @@ public partial class ExportDialog : Window
 
         ChosenPreset = CurrentPreset;
         ChosenDestinationPath = (DestinationTextBox.Text ?? string.Empty).Trim();
+        var (rStart, rEnd, _) = GetEffectiveRange();
+        ChosenRangeStart = rStart;
+        ChosenRangeEnd = rEnd;
         Close(true);
     }
 }

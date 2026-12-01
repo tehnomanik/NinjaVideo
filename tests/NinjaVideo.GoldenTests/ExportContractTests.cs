@@ -271,6 +271,53 @@ public sealed class ExportContractTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Export_InOutRange_FrameSnapshotPng_AndAudioPeakNormalizer_WorkEndToEnd()
+    {
+        var binaries = FfmpegLocator.Resolve();
+        string src = Path.Combine(_tempDir, "range_src.mp4");
+        // 4s source with quiet -18 dBFS (~0.125 amplitude) 440 Hz tone
+        Assert.Equal(0, (await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+            ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=4", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4", "-af", "volume=0.125", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", src],
+            CancellationToken.None, TimeSpan.FromSeconds(25))).ExitCode);
+
+        var ffprobe = new FfprobeService(binaries.FfprobePath);
+        var asset = (await ffprobe.ProbeAsync(src)).Asset;
+        string appRoot = Path.Combine(_tempDir, "range_appdata");
+        var cachePaths = new MediaCachePaths(new AppDataPaths(appRoot));
+        Assert.True((await MediaJobs.RunWaveformAsync(binaries.FfmpegPath, asset, cachePaths, new JobExecutionContext(0, _ => { }, CancellationToken.None))).Succeeded);
+
+        var doc = TimelineDocument.CreateDefault();
+        doc = new AddAssetCommand(asset).Apply(doc);
+        Guid v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var clip = new Clip(Guid.NewGuid(), asset.Id, v1, TimeCode.Zero, TimeCode.FromSeconds(4), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false);
+        doc = new AddClipCommand(clip).Apply(doc);
+
+        // 1. Audio Peak Normalizer should compute gain > 2.0 (capped at 4.0) for quiet -18 dBFS audio
+        double normGain = AudioPeakNormalizer.ComputeNormalizedGain(cachePaths, asset, clip);
+        Assert.InRange(normGain, 2.5, 4.0);
+
+        // 2. FrameSnapshotExporter writes exact 1920x1080 PNG at t = 1.5s
+        string pngOut = Path.Combine(_tempDir, "snap_f45.png");
+        FrameSnapshotExporter.ExportFramePng(doc, TimeCode.FromSeconds(1.5), pngOut);
+        Assert.True(File.Exists(pngOut));
+        using (var pngBmp = SKBitmap.Decode(pngOut))
+        {
+            Assert.NotNull(pngBmp);
+            Assert.Equal(doc.Settings.Width, pngBmp.Width);
+            Assert.Equal(doc.Settings.Height, pngBmp.Height);
+        }
+
+        // 3. In/Out Range export [1.0s, 2.5s) produces ~1.5s MP4 (45 frames)
+        string rangeMp4 = Path.Combine(_tempDir, "range_export.mp4");
+        var rangeSpec = new ExportJobSpec(
+            Guid.NewGuid(), doc, rangeMp4, appRoot, ExportPresets.Light720p30,
+            RangeStart: TimeCode.FromSeconds(1.0), RangeEnd: TimeCode.FromSeconds(2.5));
+        Assert.Equal(0, await ExportWorkerRunner.ExecuteAsync(rangeSpec));
+        var probedRange = await ffprobe.ProbeAsync(rangeMp4);
+        Assert.InRange(probedRange.Asset.Duration.Seconds, 1.35, 1.65);
+    }
+
     private static int FindFourCc(byte[] data, ReadOnlySpan<byte> fourcc)
     {
         for (int i = 4; i <= data.Length - 4; i++)

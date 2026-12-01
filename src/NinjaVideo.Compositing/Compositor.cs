@@ -92,7 +92,7 @@ public sealed class Compositor : ICompositor, IDisposable
 
                 if (directA && directB && prevDrawn == 0)
                 {
-                    BlendDirectToBitmap(activeTr.Type, resA.PinnedBuffer!, resB.PinnedBuffer!, target, p);
+                    BlendDirectToBitmap(activeTr.Type, resA.PinnedBuffer!, resB.PinnedBuffer!, target, p, activeTr.Easing);
                     continue;
                 }
 
@@ -102,7 +102,7 @@ public sealed class Compositor : ICompositor, IDisposable
 
                     if (directA && directB)
                     {
-                        BlendDirectToBitmap(activeTr.Type, resA.PinnedBuffer!, resB.PinnedBuffer!, _scratchBlend!, p);
+                        BlendDirectToBitmap(activeTr.Type, resA.PinnedBuffer!, resB.PinnedBuffer!, _scratchBlend!, p, activeTr.Easing);
                         paint.Color = SKColors.White;
                         canvas.DrawBitmap(_scratchBlend!, 0, 0, paint);
                         continue;
@@ -122,11 +122,11 @@ public sealed class Compositor : ICompositor, IDisposable
 
                     if (prevDrawn == 0)
                     {
-                        TransitionBlender.Blend(activeTr.Type, _scratchA!, _scratchB!, target, p);
+                        TransitionBlender.Blend(activeTr.Type, _scratchA!, _scratchB!, target, p, activeTr.Easing);
                     }
                     else
                     {
-                        TransitionBlender.Blend(activeTr.Type, _scratchA!, _scratchB!, _scratchBlend!, p);
+                        TransitionBlender.Blend(activeTr.Type, _scratchA!, _scratchB!, _scratchBlend!, p, activeTr.Easing);
                         paint.Color = SKColors.White;
                         canvas.DrawBitmap(_scratchBlend!, 0, 0, paint);
                     }
@@ -211,7 +211,8 @@ public sealed class Compositor : ICompositor, IDisposable
         NinjaVideo.Media.PinnedFrameBuffer bufA,
         NinjaVideo.Media.PinnedFrameBuffer bufB,
         SKBitmap target,
-        double progress)
+        double progress,
+        TransitionEasing easing)
     {
         TransitionBlender.BlendPixels(
             type,
@@ -219,7 +220,8 @@ public sealed class Compositor : ICompositor, IDisposable
             (byte*)bufB.DataPtr, bufB.Stride,
             (byte*)target.GetPixels(), target.RowBytes,
             target.Width, target.Height,
-            progress);
+            progress,
+            easing);
     }
 
     private static void DrawResolvedToCanvas(

@@ -56,7 +56,10 @@ public static class ExportWorkerRunner
         string tempWavPath = string.Empty;
         string tempMp4Path = string.Empty;
 
-        long totalFrames = Math.Max(1L, spec.Document.TotalDuration.TotalFrames(spec.Preset.Fps));
+        var rangeStart = TimeCode.Clamp(spec.RangeStart ?? TimeCode.Zero, TimeCode.Zero, spec.Document.TotalDuration);
+        var rangeEnd = TimeCode.Clamp(spec.RangeEnd ?? spec.Document.TotalDuration, rangeStart, spec.Document.TotalDuration);
+        var exportDuration = TimeCode.Max(TimeCode.Zero, rangeEnd - rangeStart);
+        long totalFrames = Math.Max(1L, exportDuration.TotalFrames(spec.Preset.Fps));
         var sw = Stopwatch.StartNew();
         var stderrRing = new Queue<string>(32);
         var stderrLock = new object();
@@ -68,7 +71,7 @@ public static class ExportWorkerRunner
             var snap = new TimelineSnapshot(1, spec.Document);
 
             // 1. Pre-flight space & destination check on destination volume; place temp WAV/MP4 beside destination for atomic rename
-            long neededBytes = ExportFfmpegBuilder.EstimateRequiredBytes(spec.Document, spec.Preset);
+            long neededBytes = ExportFfmpegBuilder.EstimateRequiredBytes(spec.Document, spec.Preset, exportDuration.Seconds);
             var (ok, destErr) = ExportFfmpegBuilder.ValidateDestinationAndSpace(spec.DestinationPath, neededBytes);
             if (!ok)
                 throw new IOException(destErr ?? "Destination validation failed.");
@@ -83,7 +86,8 @@ public static class ExportWorkerRunner
                 cachePaths,
                 binaries.FfmpegPath,
                 tempWavPath,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                rangeStart.Seconds).ConfigureAwait(false);
 
             // 3. Spawn ffmpeg consuming BGRA rawvideo on stdin + WAV input 1
             var ffArgs = ExportFfmpegBuilder.BuildArgs(spec.Preset, tempWavPath, tempMp4Path);
@@ -168,7 +172,7 @@ public static class ExportWorkerRunner
             for (long n = 0; n < totalFrames; n++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var t = TimeCode.FromFrames(n, spec.Preset.Fps);
+                var t = rangeStart + TimeCode.FromFrames(n, spec.Preset.Fps);
                 compositor.Render(snap, t, target, resolver);
                 resolver.RetireCompletedStreams(spec.Document, t);
 

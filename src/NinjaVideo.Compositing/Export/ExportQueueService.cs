@@ -96,7 +96,9 @@ public sealed class ExportQueueService : IDisposable
 
     private async Task<ExportProgressState> RunWithRetriesAsync(ExportJobSpec spec, int maxRetries)
     {
-        long estTotalFrames = Math.Max(1L, spec.Document.TotalDuration.TotalFrames(spec.Preset.Fps));
+        var rStart = TimeCode.Clamp(spec.RangeStart ?? TimeCode.Zero, TimeCode.Zero, spec.Document.TotalDuration);
+        var rEnd = TimeCode.Clamp(spec.RangeEnd ?? spec.Document.TotalDuration, rStart, spec.Document.TotalDuration);
+        long estTotalFrames = Math.Max(1L, TimeCode.Max(TimeCode.Zero, rEnd - rStart).TotalFrames(spec.Preset.Fps));
         var lastState = new ExportProgressState(
             spec.JobId,
             spec.DestinationPath,

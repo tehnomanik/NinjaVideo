@@ -78,3 +78,12 @@ Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5
 | 10-min export pipe-deadlock soak (`--soak-export-10min`, `Light 720p30 (fast)`) | Complete 18,000-frame mux with live progress and no pipe hang | **49.23 s (365.6 fps, 290 progress events)** | Concurrent `stdout` (`-progress pipe:1`) & `stderr` async drains while writing BGRA stdin |
 | 4K throughput gate (`--bench-export-4k`, 120 frames 4K30 + `CrossFade` transition) | ≥ 0.5× realtime gate check | **Hardware `h264_nvenc`: 5.68 s (21.14 fps, 0.70×)** · **Software `libx264 CRF 18`: 6.52 s (18.40 fps, 0.61×)** | Both exceed `0.5×`; **`filter_complex` fast lane deferred** — v1 keeps single deterministic CPU `Compositor` across all presets |
 | Automated solution test suites (Release) | 100% passing | **69/69 tests passed** (`Core.Tests` 34/34, `GoldenTests` 13/13, `Media.Tests` 15/15, `Audio.Tests` 7/7) | VLC/QuickTime/browser manual playback & multi-machine cross-host hash comparison remain manual |
+
+## Post-M5 — Editing & Export Enhancements
+
+| Criterion / Check | Target | Measured | Notes |
+|---|---|---|---|
+| Copy / Paste / Duplicate (`Ctrl+C` / `Ctrl+V` / `Ctrl+D`) & `CloseGapCommand` | Atomic undo/redo; preserves transitions | **Pass** | Verified by `CloseGapCommand_And_GainAndEasing_PreserveTransitionsAndRoundtripOnUndo` (`NinjaVideo.Core.Tests`) |
+| `WipeUp`, `WipeDown`, & `TransitionEasing.Smoothstep` | ≤ 1.0 ms/frame at 540p, deterministic | **Pass (46 ms suite run)** | Verified in `TransitionBlender_AllFiveTypes_DeterministicAndUnderOneMillisecondAt540p` (`NinjaVideo.GoldenTests`) |
+| In/Out Range export, PNG frame snapshot & `AudioPeakNormalizer` (`4.0×` cap) | Sub-range A/V sync, valid PNG grab, `-1 dBFS` peak normalize | **Pass (1 s)** | Verified end-to-end in `Export_InOutRange_FrameSnapshotPng_AndAudioPeakNormalizer_WorkEndToEnd` (`NinjaVideo.GoldenTests`) |
+| Automated solution test suites (Release) | 100% passing | **71/71 tests passed** (`Core.Tests` 35/35, `GoldenTests` 14/14, `Media.Tests` 15/15, `Audio.Tests` 7/7) | Full `NinjaVideo.sln` Release build succeeded with 0 warnings and 0 errors |

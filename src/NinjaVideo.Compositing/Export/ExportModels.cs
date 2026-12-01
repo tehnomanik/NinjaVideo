@@ -75,7 +75,9 @@ public sealed record ExportJobSpec(
     string AppDataRoot,
     ExportPreset Preset,
     bool RecordFrameHashes = false,
-    string? OutputHashesPath = null)
+    string? OutputHashesPath = null,
+    TimeCode? RangeStart = null,
+    TimeCode? RangeEnd = null)
 {
     private static readonly JsonSerializerOptions JsonOpts = ProjectSerializer.CreateOptions(indented: false);
 

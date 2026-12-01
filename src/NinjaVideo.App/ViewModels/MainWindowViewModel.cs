@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
@@ -256,6 +257,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     [ObservableProperty]
     private bool _hasToastRevealAction;
 
+    [ObservableProperty]
+    private TimeCode? _inPoint;
+
+    [ObservableProperty]
+    private TimeCode? _outPoint;
+
+    private Clip? _copiedClipTemplate;
     private string? _lastExportedPath;
     private readonly ExportQueueService _exportQueue = new();
     private CancellationTokenSource? _toastCts;
@@ -343,6 +351,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         _playback.NotifySnapshotChanged();
     }
 
+    private static readonly string AppVersion = ResolveAppVersion();
+
+    private static string ResolveAppVersion()
+    {
+        var raw = typeof(MainWindowViewModel).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (string.IsNullOrWhiteSpace(raw))
+            return typeof(MainWindowViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+
+        int plus = raw.IndexOf('+');
+        return plus > 0 ? raw[..plus] : raw;
+    }
+
     public string WindowTitle
     {
         get
@@ -351,7 +372,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
                 ? Path.GetFileName(_session.ProjectPath)
                 : "Untitled Project";
             string dirty = _session.IsDirty ? "*" : string.Empty;
-            return $"{name}{dirty} — NinjaVideo";
+            return $"{name}{dirty} — NinjaVideo v{AppVersion}";
         }
     }
 
@@ -503,7 +524,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         {
             if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
             if (IsTrackLocked(clip.TrackId)) return;
-            double clamped = Math.Clamp(value, 0.0, 1.5);
+            double clamped = Math.Clamp(value, 0.0, 4.0);
             if (Math.Abs(clamped - clip.Gain) < 0.001) return;
 
             var cmd = new SetClipPropsCommand(clip.Id, clamped, clip.FadeIn, clip.FadeOut, clip.MuteSourceAudio);
@@ -574,12 +595,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         TransitionType.DipToBlack,
         TransitionType.DipToWhite,
         TransitionType.WipeLeft,
-        TransitionType.WipeRight
+        TransitionType.WipeRight,
+        TransitionType.WipeUp,
+        TransitionType.WipeDown
     ];
 
     private static readonly TransitionType[] AudioTransitionTypes =
     [
         TransitionType.CrossFade
+    ];
+
+    public IReadOnlyList<TransitionEasing> AvailableTransitionEasings { get; } =
+    [
+        TransitionEasing.Linear,
+        TransitionEasing.Smoothstep
     ];
 
     public IReadOnlyList<TransitionType> AvailableTransitionTypes
@@ -605,8 +634,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             if (IsTrackLocked(tr.TrackId) || value == tr.Type) return;
             try
             {
-                _session.Commands.Execute(new SetTransitionCommand(tr.Id, value, tr.Duration));
+                _session.Commands.Execute(new SetTransitionCommand(tr.Id, value, tr.Duration, tr.Easing));
                 StatusMessage = $"Transition set to {value}";
+            }
+            catch (InvalidOperationException ex)
+            {
+                ShowToast(ex.Message);
+                NotifyInspectorChanged();
+            }
+        }
+    }
+
+    public TransitionEasing SelectedTransitionEasing
+    {
+        get => SelectedTransition?.Easing ?? TransitionEasing.Linear;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedTransition is not { } tr) return;
+            if (IsTrackLocked(tr.TrackId) || value == tr.Easing) return;
+            try
+            {
+                _session.Commands.Execute(new SetTransitionCommand(tr.Id, tr.Type, tr.Duration, value));
+                StatusMessage = $"Transition easing: {value}";
             }
             catch (InvalidOperationException ex)
             {
@@ -628,7 +677,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             if (dur == tr.Duration) return;
             try
             {
-                _session.Commands.Execute(new SetTransitionCommand(tr.Id, tr.Type, dur));
+                _session.Commands.Execute(new SetTransitionCommand(tr.Id, tr.Type, dur, tr.Easing));
                 StatusMessage = $"Transition duration: {frames} frames";
             }
             catch (InvalidOperationException ex)
@@ -687,8 +736,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             OnPropertyChanged(nameof(SelectedClipFadeOutFrames));
             OnPropertyChanged(nameof(SelectedClipMuteSourceAudio));
             OnPropertyChanged(nameof(CanDetachSelectedClipAudio));
+            OnPropertyChanged(nameof(CanNormalizeSelectedClipAudio));
             OnPropertyChanged(nameof(AvailableTransitionTypes));
             OnPropertyChanged(nameof(SelectedTransitionType));
+            OnPropertyChanged(nameof(SelectedTransitionEasing));
             OnPropertyChanged(nameof(SelectedTransitionDurationFrames));
             OnPropertyChanged(nameof(SelectedTransitionCutText));
             OnPropertyChanged(nameof(SelectedTransitionMaxFramesText));
@@ -1304,7 +1355,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             var existing = Document.Transitions.FirstOrDefault(t => t.LeftClipId == leftClipId && t.RightClipId == rightClipId);
             if (existing is not null)
             {
-                _session.Commands.Execute(new SetTransitionCommand(existing.Id, type, existing.Duration));
+                _session.Commands.Execute(new SetTransitionCommand(existing.Id, type, existing.Duration, existing.Easing));
                 SelectedTransitionId = existing.Id;
                 SelectedClipId = null;
                 StatusMessage = $"Updated transition to {type}";
@@ -1591,7 +1642,198 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         return ExportPresets.GetAvailablePresets(hw?.Hardware);
     }
 
-    public void StartExport(ExportPreset preset, string destinationPath)
+    public bool HasCopiedClip => _copiedClipTemplate is not null;
+    public bool HasInOutRange => InPoint.HasValue || OutPoint.HasValue;
+    public bool CanNormalizeSelectedClipAudio => SelectedClip is { } c && CanNormalizeClipAudio(c.Id);
+
+    public bool CanNormalizeClipAudio(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return false;
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+        return asset is not null && asset.HasAudio && asset.Kind != MediaKind.Image;
+    }
+
+    [RelayCommand]
+    private void NormalizeSelectedClipAudio()
+    {
+        if (SelectedClip is { } c)
+            NormalizeClipAudio(c.Id);
+    }
+
+    public void NormalizeClipAudio(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId) || _session.Commands.IsInTransaction) return;
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+        if (asset is null || !asset.HasAudio || asset.Kind == MediaKind.Image) return;
+
+        double targetGain = AudioPeakNormalizer.ComputeNormalizedGain(_mediaService.CachePaths, asset, clip);
+        if (Math.Abs(targetGain - clip.Gain) < 0.01)
+        {
+            ShowToast("Clip audio is already normalized");
+            return;
+        }
+
+        _session.Commands.Execute(new SetClipPropsCommand(clip.Id, targetGain, clip.FadeIn, clip.FadeOut, clip.MuteSourceAudio));
+        StatusMessage = $"Normalized audio gain to {targetGain:F2}×";
+        ShowToast($"Normalized audio to {targetGain:F2}×");
+    }
+
+    [RelayCommand]
+    private void CopySelectedClip()
+    {
+        if (SelectedClip is not { } clip) return;
+        _copiedClipTemplate = clip;
+        OnPropertyChanged(nameof(HasCopiedClip));
+        StatusMessage = "Copied clip";
+    }
+
+    [RelayCommand]
+    private void PasteClipAtPlayhead() => PasteClipAtTime(Playhead, preferredTrackId: null);
+
+    public void PasteClipAtTime(TimeCode targetTime, Guid? preferredTrackId)
+    {
+        if (_copiedClipTemplate is not { } src || _session.Commands.IsInTransaction) return;
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == src.AssetId);
+        if (asset is null)
+        {
+            ShowToast("Copied clip's asset is no longer in project");
+            return;
+        }
+
+        var origTrack = Document.Tracks.FirstOrDefault(t => t.Id == src.TrackId);
+        Track? targetTrack = preferredTrackId is { } tid
+            ? Document.Tracks.FirstOrDefault(t => t.Id == tid && !t.Locked)
+            : (origTrack is not null && !origTrack.Locked ? origTrack : null);
+
+        if (targetTrack is not null && origTrack is not null && targetTrack.Kind != origTrack.Kind && asset.Kind != MediaKind.Video)
+            targetTrack = null;
+        if (targetTrack is not null && asset.Kind == MediaKind.Image && targetTrack.Kind != TrackKind.Video)
+            targetTrack = null;
+        if (targetTrack is not null && asset.Kind == MediaKind.Audio && targetTrack.Kind != TrackKind.Audio)
+            targetTrack = null;
+
+        targetTrack ??= Document.Tracks.FirstOrDefault(t =>
+            !t.Locked &&
+            (asset.Kind == MediaKind.Video ? (origTrack?.Kind ?? TrackKind.Video) == t.Kind : t.Kind == (asset.Kind == MediaKind.Audio ? TrackKind.Audio : TrackKind.Video)));
+
+        if (targetTrack is null)
+        {
+            ShowToast("No unlocked compatible track to paste onto");
+            return;
+        }
+
+        var qTime = targetTime.QuantizeToFrameGrid(Document.Settings.Fps);
+        var pasted = src with
+        {
+            Id = Guid.NewGuid(),
+            TrackId = targetTrack.Id,
+            TrackStart = qTime
+        };
+
+        _session.Commands.Execute(new AddClipCommand(pasted));
+        SelectedClipId = pasted.Id;
+        SelectedTransitionId = null;
+        StatusMessage = $"Pasted clip on {targetTrack.Name}";
+    }
+
+    [RelayCommand]
+    private void DuplicateSelectedClip()
+    {
+        if (SelectedClip is { } clip)
+            DuplicateClipById(clip.Id);
+    }
+
+    public void DuplicateClipById(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId) || _session.Commands.IsInTransaction) return;
+
+        var dup = clip with { Id = Guid.NewGuid(), TrackStart = clip.TrackEnd };
+        _session.Commands.Execute(new AddClipCommand(dup));
+        SelectedClipId = dup.Id;
+        SelectedTransitionId = null;
+        StatusMessage = "Duplicated clip";
+    }
+
+    public bool CanCloseGapAt(Guid trackId, TimeCode clickTime)
+    {
+        if (IsTrackLocked(trackId)) return false;
+        return TimelineGapHelper.FindEmptyGapAt(Document, trackId, clickTime).HasValue;
+    }
+
+    public void CloseGapAt(Guid trackId, TimeCode clickTime)
+    {
+        if (IsTrackLocked(trackId) || _session.Commands.IsInTransaction) return;
+        var gap = TimelineGapHelper.FindEmptyGapAt(Document, trackId, clickTime);
+        if (gap is null) return;
+
+        _session.Commands.Execute(new CloseGapCommand(trackId, gap.Value.GapStart, gap.Value.GapEnd));
+        StatusMessage = $"Closed {(gap.Value.GapEnd - gap.Value.GapStart).Seconds:F2}s gap";
+    }
+
+    [RelayCommand]
+    private void SetInPoint()
+    {
+        var t = Playhead.QuantizeToFrameGrid(Document.Settings.Fps);
+        InPoint = t;
+        if (OutPoint.HasValue && OutPoint.Value <= t)
+            OutPoint = null;
+        OnPropertyChanged(nameof(HasInOutRange));
+        StatusMessage = $"In point set: {t.ToTimecodeString(Document.Settings.Fps)}";
+    }
+
+    [RelayCommand]
+    private void SetOutPoint()
+    {
+        var t = Playhead.QuantizeToFrameGrid(Document.Settings.Fps);
+        OutPoint = t;
+        if (InPoint.HasValue && InPoint.Value >= t)
+            InPoint = null;
+        OnPropertyChanged(nameof(HasInOutRange));
+        StatusMessage = $"Out point set: {t.ToTimecodeString(Document.Settings.Fps)}";
+    }
+
+    [RelayCommand]
+    private void ClearInOutPoints()
+    {
+        InPoint = null;
+        OutPoint = null;
+        OnPropertyChanged(nameof(HasInOutRange));
+        StatusMessage = "Cleared In/Out points";
+    }
+
+    public async Task SaveFrameSnapshotAsync(string pngPath)
+    {
+        var docSnapshot = Document;
+        var t = Playhead;
+        try
+        {
+            StatusMessage = "Exporting PNG snapshot...";
+            await Task.Run(() => FrameSnapshotExporter.ExportFramePng(docSnapshot, t, pngPath));
+            _lastExportedPath = pngPath;
+            HasCompletedExportReveal = true;
+            StatusMessage = $"Saved frame PNG: {Path.GetFileName(pngPath)}";
+            ShowToast($"Saved PNG frame: {Path.GetFileName(pngPath)}", allowReveal: true);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = "Frame snapshot failed";
+            ShowToast($"Snapshot failed: {ex.Message}");
+        }
+    }
+
+    public string BuildDefaultSnapshotFileName()
+    {
+        string proj = !string.IsNullOrWhiteSpace(CurrentProjectPath)
+            ? Path.GetFileNameWithoutExtension(CurrentProjectPath)
+            : "frame";
+        long frame = Playhead.TotalFrames(Document.Settings.Fps);
+        return $"{proj}-f{frame}.png";
+    }
+
+    public void StartExport(ExportPreset preset, string destinationPath, TimeCode? rangeStart = null, TimeCode? rangeEnd = null)
     {
         if (Document.Clips.IsDefaultOrEmpty)
         {
@@ -1608,7 +1850,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             Document,
             destinationPath,
             _mediaService.CachePaths.AppPaths.RootDir,
-            preset);
+            preset,
+            RangeStart: rangeStart,
+            RangeEnd: rangeEnd);
 
         IsExporting = true;
         ExportProgressPercent = 0;

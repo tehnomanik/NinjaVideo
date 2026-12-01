@@ -65,3 +65,35 @@ public static class TransitionHandles
         return Math.Max(0, new TimeCode(maxFlicks).TotalFrames(fps));
     }
 }
+
+public static class TimelineGapHelper
+{
+    /// <summary>
+    /// If <paramref name="time"/> falls inside an empty gap on <paramref name="trackId"/> with downstream
+    /// clips after it, returns [GapStart, GapEnd). Returns null if no downstream clip follows.
+    /// </summary>
+    public static (TimeCode GapStart, TimeCode GapEnd)? FindEmptyGapAt(TimelineDocument doc, Guid trackId, TimeCode time)
+    {
+        var trackClips = doc.Clips
+            .Where(c => c.TrackId == trackId)
+            .OrderBy(c => c.TrackStart)
+            .ToList();
+
+        if (trackClips.Count == 0)
+            return null;
+
+        TimeCode cursor = TimeCode.Zero;
+        foreach (var c in trackClips)
+        {
+            if (time >= cursor && time < c.TrackStart && c.TrackStart > cursor)
+                return (cursor, c.TrackStart);
+
+            if (time >= c.TrackStart && time < c.TrackEnd)
+                return null; // Inside a clip, not a gap
+
+            cursor = c.TrackEnd;
+        }
+
+        return null;
+    }
+}

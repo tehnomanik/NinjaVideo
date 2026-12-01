@@ -20,7 +20,8 @@ public static class OfflineAudioRenderer
         MediaCachePaths cachePaths,
         string ffmpegPath,
         string outputWavPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        double rangeStartSeconds = 0.0)
     {
         double durSec = Math.Max(0.0, totalVideoFrames / Math.Max(1e-6, presetFps.ToDouble()));
         long totalSamples = Math.Max(0L, (long)Math.Round(durSec * AudioMixer.SampleRate));
@@ -64,7 +65,7 @@ public static class OfflineAudioRenderer
         {
             cancellationToken.ThrowIfCancellationRequested();
             int chunkSamples = (int)Math.Min(chunkMaxSamples, totalSamples - writtenSamples);
-            double t0Sec = (double)writtenSamples / AudioMixer.SampleRate;
+            double t0Sec = Math.Max(0.0, rangeStartSeconds) + (double)writtenSamples / AudioMixer.SampleRate;
 
             var floatSpan = mixBuf.AsSpan(0, chunkSamples * AudioMixer.Channels);
             floatSpan.Clear();

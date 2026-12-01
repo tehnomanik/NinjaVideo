@@ -88,6 +88,16 @@ public sealed class TimelineControl : Control
             0.0,
             defaultBindingMode: Avalonia.Data.BindingMode.TwoWay);
 
+    public static readonly StyledProperty<TimeCode?> InPointProperty =
+        AvaloniaProperty.Register<TimelineControl, TimeCode?>(
+            nameof(InPoint),
+            null);
+
+    public static readonly StyledProperty<TimeCode?> OutPointProperty =
+        AvaloniaProperty.Register<TimelineControl, TimeCode?>(
+            nameof(OutPoint),
+            null);
+
     // Static reused brushes & pens (zero Render allocations)
     private static readonly IBrush BgBrush = new SolidColorBrush(Color.Parse("#14161B"));
     private static readonly IBrush RulerBgBrush = new SolidColorBrush(Color.Parse("#1B1E25"));
@@ -115,6 +125,9 @@ public sealed class TimelineControl : Control
     private static readonly IBrush SelectionHandleBrush = new SolidColorBrush(Color.Parse("#FFD166"));
     private static readonly IBrush PlayheadBrush = new SolidColorBrush(Color.Parse("#F55D3E"));
     private static readonly IBrush ScrubShadowBrush = new SolidColorBrush(Color.Parse("#38FFFFFF"));
+    private static readonly IBrush RangeOutsideDimBrush = new SolidColorBrush(Color.Parse("#24000000"));
+    private static readonly IBrush RangeMarkerBrush = new SolidColorBrush(Color.Parse("#22D3EE"));
+    private static readonly IBrush RangeFillBrush = new SolidColorBrush(Color.Parse("#2622D3EE"));
 
     private static readonly IPen GridPen = new Pen(new SolidColorBrush(Color.Parse("#232732")), 1);
     private static readonly IPen MajorTickPen = new Pen(new SolidColorBrush(Color.Parse("#586173")), 1);
@@ -129,6 +142,7 @@ public sealed class TimelineControl : Control
     private static readonly IPen WaveformStrokePen = new Pen(WaveformPenBrush, 1.2);
     private static readonly IPen PlayheadPen = new Pen(PlayheadBrush, 1.5);
     private static readonly IPen ScrubShadowPen = new Pen(ScrubShadowBrush, 1);
+    private static readonly IPen RangeMarkerPen = new Pen(RangeMarkerBrush, 1.5);
 
     private static readonly Typeface MonoTypeface = new("Consolas, Menlo, monospace");
     private static readonly Typeface UiTypeface = Typeface.Default;
@@ -171,7 +185,8 @@ public sealed class TimelineControl : Control
         int ClipX,
         int ClipW,
         int ClipH,
-        int PpsMilli);
+        int PpsMilli,
+        bool FullLane);
 
     private enum HitKind
     {
@@ -244,7 +259,9 @@ public sealed class TimelineControl : Control
             SelectedTransitionIdProperty,
             IsSnapEnabledProperty,
             IsRippleModeProperty,
-            VerticalScrollOffsetProperty);
+            VerticalScrollOffsetProperty,
+            InPointProperty,
+            OutPointProperty);
     }
 
     public TimelineControl()
@@ -324,6 +341,18 @@ public sealed class TimelineControl : Control
     {
         get => GetValue(VerticalScrollOffsetProperty);
         set => SetValue(VerticalScrollOffsetProperty, Math.Max(0.0, value));
+    }
+
+    public TimeCode? InPoint
+    {
+        get => GetValue(InPointProperty);
+        set => SetValue(InPointProperty, value);
+    }
+
+    public TimeCode? OutPoint
+    {
+        get => GetValue(OutPointProperty);
+        set => SetValue(OutPointProperty, value);
     }
 
     public bool HasActiveDrag => _dragMode != DragMode.None;
@@ -1256,18 +1285,18 @@ public sealed class TimelineControl : Control
                         var clipRect = new Rect(drawX, lane.Y + 4, drawW, Math.Max(8, lane.Height - 8));
 
                         _assetsById.TryGetValue(clip.AssetId, out var asset);
-                        var brush = asset?.Kind switch
-                        {
-                            MediaKind.Audio => AudioClipBrush,
-                            MediaKind.Image => ImageClipBrush,
-                            _ => clip.MuteSourceAudio ? VideoMutedClipBrush : VideoClipBrush
-                        };
+                        bool isAudioLane = track.Kind == TrackKind.Audio;
+                        var brush = isAudioLane || asset?.Kind == MediaKind.Audio
+                            ? AudioClipBrush
+                            : asset?.Kind == MediaKind.Image
+                                ? ImageClipBrush
+                                : (clip.MuteSourceAudio ? VideoMutedClipBrush : VideoClipBrush);
 
                         context.FillRectangle(brush, clipRect, 2.0f);
 
                         if (rawW >= SubPixelThresholdPx && drawW >= 8.0)
                         {
-                            RenderClipContents(context, clip, asset, clipRect, x0, x1, pps);
+                            RenderClipContents(context, clip, asset, isAudioLane, clipRect, x0, x1, pps);
                         }
 
                         bool isSelected = selectedId == clip.Id;
@@ -1328,6 +1357,8 @@ public sealed class TimelineControl : Control
                                 TransitionType.DipToWhite => "DTW",
                                 TransitionType.WipeLeft => "WL",
                                 TransitionType.WipeRight => "WR",
+                                TransitionType.WipeUp => "WU",
+                                TransitionType.WipeDown => "WD",
                                 _ => "T"
                             };
                             string trText = trRect.Width >= 54.0
@@ -1363,7 +1394,36 @@ public sealed class TimelineControl : Control
             context.DrawText(hint, new Point(hx, hy));
         }
 
-        // 5. Snapping guide (vertical line + diamond marker)
+        // 5. In/Out export range overlay & brackets
+        var inPt = InPoint;
+        var outPt = OutPoint;
+        if (inPt.HasValue || outPt.HasValue)
+        {
+            double inX = inPt.HasValue ? TimeToX(inPt.Value) : 0.0;
+            double outX = outPt.HasValue ? TimeToX(outPt.Value) : width;
+            if (inPt.HasValue && inX > 0)
+                context.FillRectangle(RangeOutsideDimBrush, new Rect(0, RulerHeight, Math.Min(width, inX), height - RulerHeight));
+            if (outPt.HasValue && outX < width)
+                context.FillRectangle(RangeOutsideDimBrush, new Rect(Math.Max(0, outX), RulerHeight, width - Math.Max(0, outX), height - RulerHeight));
+
+            double spanL = Math.Max(0, inX);
+            double spanR = Math.Min(width, outX);
+            if (spanR > spanL)
+                context.FillRectangle(RangeFillBrush, new Rect(spanL, RulerHeight - 5, spanR - spanL, 5));
+
+            if (inPt.HasValue && inX >= -4 && inX <= width + 4)
+            {
+                context.DrawLine(RangeMarkerPen, new Point(inX, 4), new Point(inX, height));
+                context.DrawLine(RangeMarkerPen, new Point(inX, 4), new Point(inX + 6, 4));
+            }
+            if (outPt.HasValue && outX >= -4 && outX <= width + 4)
+            {
+                context.DrawLine(RangeMarkerPen, new Point(outX, 4), new Point(outX, height));
+                context.DrawLine(RangeMarkerPen, new Point(outX - 6, 4), new Point(outX, 4));
+            }
+        }
+
+        // 6. Snapping guide (vertical line + diamond marker)
         if (_snapGuideTime.HasValue)
         {
             double sx = TimeToX(_snapGuideTime.Value);
@@ -1401,6 +1461,7 @@ public sealed class TimelineControl : Control
         DrawingContext context,
         Clip clip,
         MediaAsset? asset,
+        bool isAudioLane,
         Rect clipRect,
         double rawX0,
         double rawX1,
@@ -1408,8 +1469,8 @@ public sealed class TimelineControl : Control
     {
         using var _ = context.PushClip(clipRect);
 
-        // Filmstrip thumbnails (Video / Image)
-        if (MediaCache is not null && asset is not null && asset.Kind is MediaKind.Video or MediaKind.Image)
+        // Filmstrip thumbnails (Video / Image on video tracks only — never detached audio clips)
+        if (!isAudioLane && MediaCache is not null && asset is not null && asset.Kind is MediaKind.Video or MediaKind.Image)
         {
             double headerH = 16.0;
             double thumbY = clipRect.Y + headerH;
@@ -1436,12 +1497,13 @@ public sealed class TimelineControl : Control
             }
         }
 
-        // Waveform (Audio clips, or unmuted Video clips with audio)
-        if (MediaCache is not null && asset is not null && asset.HasAudio && !clip.MuteSourceAudio)
+        // Waveform (Audio-lane clips including detached video audio, or unmuted Video clips with audio)
+        if (MediaCache is not null && asset is not null && asset.HasAudio && (isAudioLane || !clip.MuteSourceAudio))
         {
             var wf = MediaCache.TryGetWaveform(asset);
             if (wf is not null && wf.Min.Length > 0)
             {
+                bool fullLane = isAudioLane || asset.Kind == MediaKind.Audio;
                 var wKey = new WaveformGeoKey(
                     clip.Id,
                     clip.SourceIn.Flicks,
@@ -1450,9 +1512,10 @@ public sealed class TimelineControl : Control
                     (int)Math.Round(clipRect.X),
                     (int)Math.Round(clipRect.Width),
                     (int)Math.Round(clipRect.Height),
-                    (int)Math.Round(pps * 1000.0));
+                    (int)Math.Round(pps * 1000.0),
+                    fullLane);
 
-                var geo = GetOrBuildWaveformGeometry(wKey, wf, clip, asset.Kind == MediaKind.Audio, clipRect, rawX0, pps);
+                var geo = GetOrBuildWaveformGeometry(wKey, wf, clip, fullLane, clipRect, rawX0, pps);
                 context.DrawGeometry(null, WaveformStrokePen, geo);
             }
         }

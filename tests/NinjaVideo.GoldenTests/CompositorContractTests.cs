@@ -337,6 +337,17 @@ public class CompositorContractTests : IDisposable
         Assert.Equal(bmpB.GetPixel(100, 270), dst1.GetPixel(100, 270));
         Assert.Equal(bmpA.GetPixel(800, 270), dst1.GetPixel(800, 270));
 
+        TransitionBlender.Blend(TransitionType.WipeDown, bmpA, bmpB, dst1, 0.5);
+        Assert.Equal(bmpB.GetPixel(480, 100), dst1.GetPixel(480, 100));
+        Assert.Equal(bmpA.GetPixel(480, 440), dst1.GetPixel(480, 440));
+
+        TransitionBlender.Blend(TransitionType.WipeUp, bmpA, bmpB, dst1, 0.5);
+        Assert.Equal(bmpA.GetPixel(480, 100), dst1.GetPixel(480, 100));
+        Assert.Equal(bmpB.GetPixel(480, 440), dst1.GetPixel(480, 440));
+
+        Assert.Equal(0.25, TransitionEase.Ease(0.25, TransitionEasing.Linear), 6);
+        Assert.Equal(0.15625, TransitionEase.Ease(0.25, TransitionEasing.Smoothstep), 6);
+
         // 540p blend cost benchmark (< 1 ms/frame)
         var sw = System.Diagnostics.Stopwatch.StartNew();
         for (int i = 0; i < 100; i++)

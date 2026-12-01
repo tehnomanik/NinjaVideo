@@ -17,6 +17,7 @@ namespace NinjaVideo.Core;
 [JsonDerivedType(typeof(DeleteClipCommand), "delete_clip")]
 [JsonDerivedType(typeof(DetachAudioCommand), "detach_audio")]
 [JsonDerivedType(typeof(SetClipPropsCommand), "set_clip_props")]
+[JsonDerivedType(typeof(CloseGapCommand), "close_gap")]
 [JsonDerivedType(typeof(AddTransitionCommand), "add_transition")]
 [JsonDerivedType(typeof(SetTransitionCommand), "set_transition")]
 [JsonDerivedType(typeof(RemoveTransitionCommand), "remove_transition")]
@@ -420,7 +421,7 @@ public sealed record AddClipCommand(Clip Clip) : ITimelineCommand
             SourceIn = sourceIn,
             Length = length,
             TrackStart = trackStart,
-            Gain = Math.Clamp(Clip.Gain, 0.0, 1.5),
+            Gain = Math.Clamp(Clip.Gain, 0.0, 4.0),
             FadeIn = fadeIn,
             FadeOut = fadeOut
         };
@@ -884,7 +885,7 @@ public sealed record SetClipPropsCommand(
 
         var updated = clip with
         {
-            Gain = Math.Clamp(Gain, 0.0, 1.5),
+            Gain = Math.Clamp(Gain, 0.0, 4.0),
             FadeIn = fadeIn,
             FadeOut = fadeOut,
             MuteSourceAudio = MuteSourceAudio
@@ -940,6 +941,7 @@ public sealed record SetTransitionCommand(
     Guid TransitionId,
     TransitionType Type,
     TimeCode Duration,
+    TransitionEasing Easing = TransitionEasing.Linear,
     [property: JsonIgnore] Transition? PreviousTransition = null) : ITimelineCommand
 {
     [JsonIgnore] public string Title => "Edit transition";
@@ -968,7 +970,7 @@ public sealed record SetTransitionCommand(
         var qDur = Duration.QuantizeToFrameGrid(doc.Settings.Fps);
         CommandHelpers.ValidateTransitionHandles(doc, track, left, right, Type, qDur);
 
-        var updated = existing with { Type = Type, Duration = qDur };
+        var updated = existing with { Type = Type, Duration = qDur, Easing = Easing };
         var nextDoc = doc with { Transitions = doc.Transitions.SetItem(idx, updated) };
         TimelineInvariants.EnsureValid(nextDoc);
         return nextDoc;
@@ -980,6 +982,49 @@ public sealed record SetTransitionCommand(
             throw new InvalidOperationException("SetTransitionCommand must be bound before reverting.");
         int idx = doc.Transitions.IndexOf(doc.Transitions.First(t => t.Id == TransitionId));
         return doc with { Transitions = doc.Transitions.SetItem(idx, PreviousTransition) };
+    }
+}
+
+public sealed record CloseGapCommand(
+    Guid TrackId,
+    TimeCode GapStart,
+    TimeCode GapEnd,
+    [property: JsonIgnore] ImmutableArray<Clip> PreviousClips = default,
+    [property: JsonIgnore] ImmutableArray<Transition> PreviousTransitions = default) : ITimelineCommand
+{
+    [JsonIgnore] public string Title => "Close empty gap";
+
+    public ITimelineCommand Bind(TimelineDocument doc) =>
+        this with { PreviousClips = doc.Clips, PreviousTransitions = doc.Transitions };
+
+    public TimelineDocument Apply(TimelineDocument doc)
+    {
+        if (doc.Tracks.All(t => t.Id != TrackId))
+            throw new InvalidOperationException($"Track {TrackId} not found.");
+        if (GapEnd <= GapStart)
+            throw new InvalidOperationException("Gap end must be strictly after gap start.");
+
+        var delta = GapEnd - GapStart;
+        var nextClips = CommandHelpers.SortClips(doc, doc.Clips.Select(c =>
+        {
+            if (c.TrackId == TrackId && c.TrackStart >= GapEnd)
+            {
+                return c with { TrackStart = TimeCode.Max(TimeCode.Zero, c.TrackStart - delta) };
+            }
+            return c;
+        }));
+
+        var nextTransitions = CommandHelpers.PruneInvalidTransitions(doc, nextClips);
+        var nextDoc = doc with { Clips = nextClips, Transitions = nextTransitions };
+        TimelineInvariants.EnsureValid(nextDoc);
+        return nextDoc;
+    }
+
+    public TimelineDocument Revert(TimelineDocument doc)
+    {
+        if (PreviousClips.IsDefault)
+            throw new InvalidOperationException("CloseGapCommand must be bound before reverting.");
+        return doc with { Clips = PreviousClips, Transitions = PreviousTransitions };
     }
 }
 

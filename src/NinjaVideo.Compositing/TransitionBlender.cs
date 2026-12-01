@@ -9,14 +9,19 @@ public static class TransitionEase
 {
     /// <summary>
     /// Shared transition easing curve used identically by real-time preview and offline export.
-    /// Linear in v1.
     /// </summary>
-    public static double Ease(double p) => Math.Clamp(p, 0.0, 1.0);
+    public static double Ease(double p, TransitionEasing easing = TransitionEasing.Linear)
+    {
+        double c = Math.Clamp(p, 0.0, 1.0);
+        return easing == TransitionEasing.Smoothstep
+            ? c * c * (3.0 - 2.0 * c)
+            : c;
+    }
 }
 
 /// <summary>
-/// Pure, deterministic CPU pixel blender for the five v1 transition types (Bgra8888 Premul).
-/// Shared between M4 preview compositing and M5 deterministic export.
+/// Pure, deterministic CPU pixel blender for transition types (Bgra8888 Premul).
+/// Shared between preview compositing and deterministic export.
 /// </summary>
 public static unsafe class TransitionBlender
 {
@@ -25,7 +30,8 @@ public static unsafe class TransitionBlender
         SKBitmap frameA,
         SKBitmap frameB,
         SKBitmap target,
-        double rawProgress)
+        double rawProgress,
+        TransitionEasing easing = TransitionEasing.Linear)
     {
         if (frameA.Width != target.Width || frameA.Height != target.Height ||
             frameB.Width != target.Width || frameB.Height != target.Height)
@@ -43,7 +49,8 @@ public static unsafe class TransitionBlender
             (byte*)frameB.GetPixels(), frameB.RowBytes,
             (byte*)target.GetPixels(), target.RowBytes,
             width, height,
-            rawProgress);
+            rawProgress,
+            easing);
     }
 
     public static void BlendPixels(
@@ -52,11 +59,12 @@ public static unsafe class TransitionBlender
         byte* baseB, int strideB,
         byte* baseDst, int strideDst,
         int width, int height,
-        double rawProgress)
+        double rawProgress,
+        TransitionEasing easing = TransitionEasing.Linear)
     {
         if (width <= 0 || height <= 0) return;
 
-        double p = TransitionEase.Ease(rawProgress);
+        double p = TransitionEase.Ease(rawProgress, easing);
         int rowBytes = width * 4;
 
         switch (type)
@@ -162,6 +170,29 @@ public static unsafe class TransitionBlender
                         Buffer.MemoryCopy(rA, rD, aBytes, aBytes);
                     if (bBytes > 0)
                         Buffer.MemoryCopy(rB + aBytes, rD + aBytes, bBytes, bBytes);
+                }
+                break;
+            }
+
+            case TransitionType.WipeDown:
+            {
+                int bRows = Math.Clamp((int)Math.Round(height * p), 0, height);
+                for (int y = 0; y < height; y++)
+                {
+                    byte* rSrc = y < bRows ? (baseB + y * strideB) : (baseA + y * strideA);
+                    Buffer.MemoryCopy(rSrc, baseDst + y * strideDst, rowBytes, rowBytes);
+                }
+                break;
+            }
+
+            case TransitionType.WipeUp:
+            {
+                int bRows = Math.Clamp((int)Math.Round(height * p), 0, height);
+                int aRows = height - bRows;
+                for (int y = 0; y < height; y++)
+                {
+                    byte* rSrc = y >= aRows ? (baseB + y * strideB) : (baseA + y * strideA);
+                    Buffer.MemoryCopy(rSrc, baseDst + y * strideDst, rowBytes, rowBytes);
                 }
                 break;
             }

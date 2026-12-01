@@ -139,6 +139,30 @@ public partial class MainWindow : Window
                 _ = OpenExportDialogAsync();
                 e.Handled = true;
                 break;
+            case Key.C when ctrl:
+                ViewModel.CopySelectedClipCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.V when ctrl:
+                ViewModel.PasteClipAtPlayheadCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.D when ctrl:
+                ViewModel.DuplicateSelectedClipCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.I when !ctrl:
+                ViewModel.SetInPointCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.O when !ctrl:
+                ViewModel.SetOutPointCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case Key.X when !ctrl && e.KeyModifiers.HasFlag(KeyModifiers.Alt):
+                ViewModel.ClearInOutPointsCommand.Execute(null);
+                e.Handled = true;
+                break;
             case Key.R when !ctrl:
                 ViewModel.ToggleRippleCommand.Execute(null);
                 e.Handled = true;
@@ -318,15 +342,33 @@ public partial class MainWindow : Window
 
     private void OnExportClick(object? sender, RoutedEventArgs e) => _ = OpenExportDialogAsync();
 
+    private void OnSnapFrameClick(object? sender, RoutedEventArgs e) => _ = SnapFrameAsync();
+
+    private async Task SnapFrameAsync()
+    {
+        if (ViewModel is null) return;
+        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "Save Frame Snapshot (PNG)",
+            SuggestedFileName = ViewModel.BuildDefaultSnapshotFileName(),
+            DefaultExtension = "png",
+            FileTypeChoices = [new FilePickerFileType("PNG Image") { Patterns = ["*.png"] }]
+        });
+
+        string? path = file?.TryGetLocalPath();
+        if (!string.IsNullOrWhiteSpace(path))
+            await ViewModel.SaveFrameSnapshotAsync(path);
+    }
+
     private async Task OpenExportDialogAsync()
     {
         if (ViewModel is null) return;
         var presets = await ViewModel.GetAvailableExportPresetsAsync();
-        var dlg = new ExportDialog(ViewModel.Document, ViewModel.CurrentProjectPath, presets);
+        var dlg = new ExportDialog(ViewModel.Document, ViewModel.CurrentProjectPath, presets, ViewModel.InPoint, ViewModel.OutPoint);
         bool confirmed = await dlg.ShowDialog<bool>(this);
         if (confirmed && dlg.ChosenPreset is not null && !string.IsNullOrWhiteSpace(dlg.ChosenDestinationPath))
         {
-            ViewModel.StartExport(dlg.ChosenPreset, dlg.ChosenDestinationPath);
+            ViewModel.StartExport(dlg.ChosenPreset, dlg.ChosenDestinationPath, dlg.ChosenRangeStart, dlg.ChosenRangeEnd);
         }
     }
 
@@ -462,6 +504,24 @@ public partial class MainWindow : Window
             detachItem.Click += (_, _) => ViewModel.DetachAudioForClip(cid);
             items.Add(detachItem);
 
+            var normItem = new MenuItem
+            {
+                Header = "Normalize audio (-1 dBFS)",
+                IsEnabled = ViewModel.CanNormalizeClipAudio(cid)
+            };
+            normItem.Click += (_, _) => ViewModel.NormalizeClipAudio(cid);
+            items.Add(normItem);
+
+            items.Add(new Separator());
+
+            var copyItem = new MenuItem { Header = "Copy (Ctrl+C)" };
+            copyItem.Click += (_, _) => { ViewModel.SelectClipForProperties(cid); ViewModel.CopySelectedClipCommand.Execute(null); };
+            items.Add(copyItem);
+
+            var dupItem = new MenuItem { Header = "Duplicate (Ctrl+D)" };
+            dupItem.Click += (_, _) => ViewModel.DuplicateClipById(cid);
+            items.Add(dupItem);
+
             items.Add(new Separator());
 
             var deleteItem = new MenuItem { Header = "Delete (Del)" };
@@ -500,6 +560,40 @@ public partial class MainWindow : Window
         }
         else
         {
+            if (ViewModel.CanCloseGapAt(trackId, clickTime))
+            {
+                var closeGapItem = new MenuItem { Header = "Close empty gap" };
+                closeGapItem.Click += (_, _) => ViewModel.CloseGapAt(trackId, clickTime);
+                items.Add(closeGapItem);
+            }
+
+            if (ViewModel.HasCopiedClip)
+            {
+                var pasteItem = new MenuItem { Header = "Paste clip here (Ctrl+V)" };
+                pasteItem.Click += (_, _) => ViewModel.PasteClipAtTime(clickTime, trackId);
+                items.Add(pasteItem);
+            }
+
+            if (items.Count > 0)
+                items.Add(new Separator());
+
+            var setInItem = new MenuItem { Header = "Set In point (I)" };
+            setInItem.Click += (_, _) => { ViewModel.Playhead = clickTime; ViewModel.SetInPointCommand.Execute(null); };
+            items.Add(setInItem);
+
+            var setOutItem = new MenuItem { Header = "Set Out point (O)" };
+            setOutItem.Click += (_, _) => { ViewModel.Playhead = clickTime; ViewModel.SetOutPointCommand.Execute(null); };
+            items.Add(setOutItem);
+
+            if (ViewModel.HasInOutRange)
+            {
+                var clearIoItem = new MenuItem { Header = "Clear In/Out points" };
+                clearIoItem.Click += (_, _) => ViewModel.ClearInOutPointsCommand.Execute(null);
+                items.Add(clearIoItem);
+            }
+
+            items.Add(new Separator());
+
             var addVideoItem = new MenuItem { Header = "Add video track" };
             addVideoItem.Click += (_, _) => ViewModel.AddVideoTrackCommand.Execute(null);
             items.Add(addVideoItem);

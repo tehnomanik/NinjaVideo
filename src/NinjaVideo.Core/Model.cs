@@ -32,7 +32,15 @@ public enum TransitionType
     DipToBlack,
     DipToWhite,
     WipeLeft,
-    WipeRight
+    WipeRight,
+    WipeUp,
+    WipeDown
+}
+
+public enum TransitionEasing
+{
+    Linear,
+    Smoothstep
 }
 
 public sealed record ProjectSettings(
@@ -93,7 +101,8 @@ public sealed record Transition(
     Guid LeftClipId,
     Guid RightClipId,
     TransitionType Type,
-    TimeCode Duration);
+    TimeCode Duration,
+    TransitionEasing Easing = TransitionEasing.Linear);
 
 /// <summary>
 /// Immutable timeline model. Mutated only on the UI thread via ITimelineCommand objects.

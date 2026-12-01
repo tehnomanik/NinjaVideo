@@ -99,9 +99,9 @@ public static class ExportFfmpegBuilder
         return ($"{fullDest}.nvexport-{jobId:N}.tmp.wav", $"{fullDest}.nvexport-{jobId:N}.tmp.mp4");
     }
 
-    public static long EstimateRequiredBytes(TimelineDocument doc, ExportPreset preset)
+    public static long EstimateRequiredBytes(TimelineDocument doc, ExportPreset preset, double? durationOverrideSeconds = null)
     {
-        double durSec = Math.Max(1.0, doc.TotalDuration.Seconds);
+        double durSec = Math.Max(1.0, durationOverrideSeconds ?? doc.TotalDuration.Seconds);
         long wavBytes = (long)(durSec * 48000.0 * 4.0);
         double estVideoBps = preset.Width >= 3840 ? 28_000_000.0
             : preset.Width >= 1920 ? (preset.Fps.ToDouble() > 45.0 ? 14_000_000.0 : 9_000_000.0)

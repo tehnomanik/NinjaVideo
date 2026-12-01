@@ -427,6 +427,56 @@ public class CommandPropertyTests
         Assert.Single(stack.Document.Transitions);
     }
 
+    [Fact]
+    public void CloseGapCommand_And_GainAndEasing_PreserveTransitionsAndRoundtripOnUndo()
+    {
+        var baseDoc = CreateSeededDocument();
+        var stack = new CommandStack(baseDoc);
+        var fps = stack.Document.Settings.Fps;
+        Guid v1 = stack.Document.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var vAsset = stack.Document.Assets.First(a => a.Kind == MediaKind.Video);
+
+        var c1 = Guid.NewGuid();
+        var c2 = Guid.NewGuid();
+        var c3 = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(c1, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromSeconds(2), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        // Gap [2s, 5s) before c2
+        stack.Execute(new AddClipCommand(new Clip(c2, vAsset.Id, v1, TimeCode.FromSeconds(2), TimeCode.FromSeconds(3), TimeCode.FromSeconds(5), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        stack.Execute(new AddClipCommand(new Clip(c3, vAsset.Id, v1, TimeCode.FromSeconds(5), TimeCode.FromSeconds(3), TimeCode.FromSeconds(8), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        var tr = new Transition(Guid.NewGuid(), v1, c2, c3, TransitionType.WipeUp, TimeCode.FromSeconds(1), TransitionEasing.Smoothstep);
+        stack.Execute(new AddTransitionCommand(tr));
+
+        Assert.Null(TimelineGapHelper.FindEmptyGapAt(stack.Document, v1, TimeCode.FromSeconds(1.0)));
+        Assert.Null(TimelineGapHelper.FindEmptyGapAt(stack.Document, v1, TimeCode.FromSeconds(12.0)));
+        var gap = TimelineGapHelper.FindEmptyGapAt(stack.Document, v1, TimeCode.FromSeconds(3.5));
+        Assert.NotNull(gap);
+        Assert.Equal(TimeCode.FromSeconds(2), gap!.Value.GapStart);
+        Assert.Equal(TimeCode.FromSeconds(5), gap.Value.GapEnd);
+
+        stack.Execute(new CloseGapCommand(v1, gap.Value.GapStart, gap.Value.GapEnd));
+        Assert.Equal(TimeCode.FromSeconds(2), stack.Document.Clips.First(c => c.Id == c2).TrackStart);
+        Assert.Equal(TimeCode.FromSeconds(5), stack.Document.Clips.First(c => c.Id == c3).TrackStart);
+        var preservedTr = Assert.Single(stack.Document.Transitions);
+        Assert.Equal(TransitionType.WipeUp, preservedTr.Type);
+        Assert.Equal(TransitionEasing.Smoothstep, preservedTr.Easing);
+
+        stack.Undo();
+        Assert.Equal(TimeCode.FromSeconds(5), stack.Document.Clips.First(c => c.Id == c2).TrackStart);
+        Assert.Single(stack.Document.Transitions);
+
+        // Gain boost up to 4.0 and SetTransitionCommand Easing round-trip via ProjectSerializer
+        stack.Execute(new SetClipPropsCommand(c1, 3.65, TimeCode.Zero, TimeCode.Zero, false));
+        stack.Execute(new SetTransitionCommand(tr.Id, TransitionType.WipeDown, TimeCode.FromFrames(20, fps), TransitionEasing.Smoothstep));
+
+        byte[] json = ProjectSerializer.SerializeToUtf8Bytes(stack.Document);
+        var reloaded = ProjectSerializer.DeserializeFromUtf8Bytes(json);
+        Assert.Equal(3.65, reloaded.Clips.First(c => c.Id == c1).Gain, 3);
+        var reloadedTr = Assert.Single(reloaded.Transitions);
+        Assert.Equal(TransitionType.WipeDown, reloadedTr.Type);
+        Assert.Equal(TransitionEasing.Smoothstep, reloadedTr.Easing);
+    }
+
     private static TimelineDocument CreateSeededDocument()
     {
         var baseDoc = TimelineDocument.CreateDefault();
