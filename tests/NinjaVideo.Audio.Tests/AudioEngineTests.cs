@@ -349,4 +349,117 @@ public class AudioEngineTests : IDisposable
             frame += batch;
         }
     }
+
+    [Fact]
+    public void TransitionAudioCrossfade_EqualPowerAtMidpointWithinHalfDb_AndMuteSourceAudioExcluded()
+    {
+        var paths = new AppDataPaths(Path.Combine(_tempDir, "tr_audio"));
+        paths.EnsureDirectoriesExist();
+        var cachePaths = new MediaCachePaths(paths);
+
+        string fileSin = Path.Combine(_tempDir, "sin440.wav");
+        string fileCos = Path.Combine(_tempDir, "cos440.wav");
+        File.WriteAllBytes(fileSin, [1]);
+        File.WriteAllBytes(fileCos, [1, 2]);
+        string fpSin = AssetFingerprint.ComputeFingerprint(fileSin);
+        string fpCos = AssetFingerprint.ComputeFingerprint(fileCos);
+
+        WriteTrigWav(cachePaths.GetAudioCachePath(AssetFingerprint.GetCacheId(fpSin)), 48000, 2, 10.0, 440.0, cosine: false);
+        WriteTrigWav(cachePaths.GetAudioCachePath(AssetFingerprint.GetCacheId(fpCos)), 48000, 2, 10.0, 440.0, cosine: true);
+
+        var assetSin = new MediaAsset(Guid.NewGuid(), MediaKind.Video, fileSin, fpSin, TimeCode.FromSeconds(10), Rational.Fps30, 1280, 720, 0, "bt709", HasAudio: true);
+        var assetCos = new MediaAsset(Guid.NewGuid(), MediaKind.Video, fileCos, fpCos, TimeCode.FromSeconds(10), Rational.Fps30, 1280, 720, 0, "bt709", HasAudio: true);
+
+        var doc = TimelineDocument.CreateDefault();
+        doc = new AddAssetCommand(assetSin).Apply(doc);
+        doc = new AddAssetCommand(assetCos).Apply(doc);
+        Guid v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var fps = doc.Settings.Fps;
+
+        var leftId = Guid.NewGuid();
+        var rightId = Guid.NewGuid();
+        // Cut at t=3.0 s, 2.0 s handles on both sides, 1.0 s CrossFade -> [2.5, 3.5)
+        doc = new AddClipCommand(new Clip(leftId, assetSin.Id, v1, TimeCode.Zero, TimeCode.FromSeconds(3), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+        doc = new AddClipCommand(new Clip(rightId, assetCos.Id, v1, TimeCode.FromSeconds(2), TimeCode.FromSeconds(3), TimeCode.FromSeconds(3), 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+
+        var tr = new Transition(Guid.NewGuid(), v1, leftId, rightId, TransitionType.CrossFade, TimeCode.FromSeconds(1));
+        var docWithTr = new AddTransitionCommand(tr).Apply(doc);
+
+        using var readers = new AudioReaderCache(cachePaths);
+        var mixer = new AudioMixer(readers);
+
+        // Measure dry single-clip RMS at t=1.0s and crossfaded RMS at p=0.5 (t=2.995..3.005s)
+        float[] dryBuf = new float[480 * 2];
+        float[] midBuf = new float[480 * 2];
+        mixer.Mix(new TimelineSnapshot(1, doc), 1.0, 480, dryBuf, MixMode.Offline, masterVolume: 1.0f);
+        mixer.Mix(new TimelineSnapshot(2, docWithTr), 2.995, 480, midBuf, MixMode.Offline, masterVolume: 1.0f);
+
+        double rmsDry = ComputeRms(dryBuf);
+        double rmsMid = ComputeRms(midBuf);
+        double diffDb = 20.0 * Math.Log10(rmsMid / Math.Max(1e-9, rmsDry));
+        Assert.InRange(diffDb, -0.5, 0.5);
+
+        // Verify MuteSourceAudio excludes left clip contribution completely during transition
+        var mutedLeftDoc = new SetClipPropsCommand(leftId, 1.0, TimeCode.Zero, TimeCode.Zero, MuteSourceAudio: true)
+            .Bind(docWithTr)
+            .Apply(docWithTr);
+        float[] mutedLeftMidBuf = new float[480 * 2];
+        mixer.Mix(new TimelineSnapshot(3, mutedLeftDoc), 2.995, 480, mutedLeftMidBuf, MixMode.Offline, masterVolume: 1.0f);
+
+        // With left muted, only right contributes sin(pi/4) ≈ 0.707 (-3 dB relative to dry)
+        double rmsMuted = ComputeRms(mutedLeftMidBuf);
+        double mutedDb = 20.0 * Math.Log10(rmsMuted / Math.Max(1e-9, rmsDry));
+        Assert.InRange(mutedDb, -3.5, -2.5);
+    }
+
+    private static double ComputeRms(float[] samples)
+    {
+        double sum = 0.0;
+        for (int i = 0; i < samples.Length; i++)
+            sum += samples[i] * samples[i];
+        return Math.Sqrt(sum / Math.Max(1, samples.Length));
+    }
+
+    private static void WriteTrigWav(string path, int sampleRate, int channels, double durationSeconds, double frequencyHz, bool cosine)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        int totalFrames = (int)(sampleRate * durationSeconds);
+        int dataBytes = totalFrames * channels * 2;
+
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        Span<byte> hdr = stackalloc byte[44];
+        "RIFF"u8.CopyTo(hdr[0..4]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[4..8], 36 + dataBytes);
+        "WAVE"u8.CopyTo(hdr[8..12]);
+        "fmt "u8.CopyTo(hdr[12..16]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[16..20], 16);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[20..22], 1);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[22..24], (short)channels);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[24..28], sampleRate);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[28..32], sampleRate * channels * 2);
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[32..34], (short)(channels * 2));
+        BinaryPrimitives.WriteInt16LittleEndian(hdr[34..36], 16);
+        "data"u8.CopyTo(hdr[36..40]);
+        BinaryPrimitives.WriteInt32LittleEndian(hdr[40..44], dataBytes);
+        fs.Write(hdr);
+
+        byte[] buf = new byte[4096 * channels * 2];
+        int frame = 0;
+        while (frame < totalFrames)
+        {
+            int batch = Math.Min(4096, totalFrames - frame);
+            for (int i = 0; i < batch; i++)
+            {
+                double phase = 2.0 * Math.PI * frequencyHz * (frame + i) / sampleRate;
+                short s = (short)((cosine ? Math.Cos(phase) : Math.Sin(phase)) * 18000);
+                for (int c = 0; c < channels; c++)
+                {
+                    int off = (i * channels + c) * 2;
+                    BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(off, 2), s);
+                }
+            }
+            fs.Write(buf, 0, batch * channels * 2);
+            frame += batch;
+        }
+    }
 }

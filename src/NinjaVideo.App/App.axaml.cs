@@ -22,7 +22,10 @@ public partial class App : Application
     private AudioFeeder? _audioFeeder;
     private GlobalFramePool? _framePool;
     private PreviewFrameResolver? _frameResolver;
+    private Compositor? _compositor;
     private PlaybackController? _playback;
+    private readonly object _engineLifecycleLock = new();
+    private bool _shuttingDown;
     private bool _handlingCrash;
 
     public override void Initialize()
@@ -32,6 +35,7 @@ public partial class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
+        WireGlobalExceptionHandlers();
         var paths = new AppDataPaths();
         paths.EnsureDirectoriesExist();
 
@@ -74,55 +78,123 @@ public partial class App : Application
                 // Initialize audio/compositor playback engine off the cold-start critical path
                 _ = Task.Run(() =>
                 {
-                    InitializePlaybackEngine();
-                    if (_playback is not null)
+                    var pb = InitializePlaybackEngine();
+                    if (pb is not null)
                     {
-                        Dispatcher.UIThread.Post(() => vm.AttachPlayback(_playback));
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            lock (_engineLifecycleLock)
+                            {
+                                if (_shuttingDown) return;
+                            }
+                            vm.AttachPlayback(pb);
+                        });
                     }
                 });
             };
 
             desktop.MainWindow = mainWindow;
-            desktop.ShutdownRequested += (_, _) =>
-            {
-                _playback?.Dispose();
-                _frameResolver?.Dispose();
-                _framePool?.Dispose();
-                _audioFeeder?.Dispose();
-                _audioReaders?.Dispose();
-                _audioOutput?.Dispose();
-                _mediaService?.Dispose();
-                _session?.Dispose();
-            };
+            desktop.ShutdownRequested += (_, _) => ShutdownServices();
+            desktop.Exit += (_, _) => ShutdownServices();
         }
 
         base.OnFrameworkInitializationCompleted();
     }
 
-    private void InitializePlaybackEngine()
+    private void ShutdownServices()
     {
-        if (_session is null || _mediaService is null) return;
-        _mediaService.WarmHardwareProbeInBackground();
-        _audioOutput = new MiniaudioOutput(useNullDevice: false);
-        var clock = new MasterClock(_audioOutput);
-        _audioReaders = new AudioReaderCache(_mediaService.CachePaths);
-        var mixer = new AudioMixer(_audioReaders);
-        _audioFeeder = new AudioFeeder(_audioOutput, mixer, () => _session.PublishedSnapshot);
-        _audioOutput.CalibrateLatency();
+        PlaybackController? playback;
+        Compositor? compositor;
+        PreviewFrameResolver? resolver;
+        GlobalFramePool? pool;
+        AudioFeeder? feeder;
+        AudioReaderCache? readers;
+        MiniaudioOutput? audioOut;
+        MediaImportService? media;
+        ProjectSession? session;
 
-        _framePool = new GlobalFramePool();
-        _frameResolver = new PreviewFrameResolver(
-            _framePool,
-            _mediaService.CachePaths,
-            id => _mediaService.GetDecoderGeneration(id));
+        lock (_engineLifecycleLock)
+        {
+            _shuttingDown = true;
+            playback = Interlocked.Exchange(ref _playback, null);
+            compositor = Interlocked.Exchange(ref _compositor, null);
+            resolver = Interlocked.Exchange(ref _frameResolver, null);
+            pool = Interlocked.Exchange(ref _framePool, null);
+            feeder = Interlocked.Exchange(ref _audioFeeder, null);
+            readers = Interlocked.Exchange(ref _audioReaders, null);
+            audioOut = Interlocked.Exchange(ref _audioOutput, null);
+            media = Interlocked.Exchange(ref _mediaService, null);
+            session = Interlocked.Exchange(ref _session, null);
+        }
+
+        playback?.Dispose();
+        compositor?.Dispose();
+        resolver?.Dispose();
+        pool?.Dispose();
+        feeder?.Dispose();
+        readers?.Dispose();
+        audioOut?.Dispose();
+        media?.Dispose();
+        session?.Dispose();
+    }
+
+    private PlaybackController? InitializePlaybackEngine()
+    {
+        ProjectSession? session;
+        MediaImportService? mediaService;
+        lock (_engineLifecycleLock)
+        {
+            if (_shuttingDown) return null;
+            session = _session;
+            mediaService = _mediaService;
+        }
+        if (session is null || mediaService is null) return null;
+
+        mediaService.WarmHardwareProbeInBackground();
+        var audioOutput = new MiniaudioOutput(useNullDevice: false);
+        var clock = new MasterClock(audioOutput);
+        var audioReaders = new AudioReaderCache(mediaService.CachePaths);
+        var mixer = new AudioMixer(audioReaders);
+        var audioFeeder = new AudioFeeder(audioOutput, mixer, () => session.PublishedSnapshot);
+        audioOutput.CalibrateLatency();
+
+        var framePool = new GlobalFramePool();
+        var frameResolver = new PreviewFrameResolver(
+            framePool,
+            mediaService.CachePaths,
+            id => mediaService.GetDecoderGeneration(id));
         var compositor = new Compositor();
-        _playback = new PlaybackController(
-            _audioOutput,
+        var playback = new PlaybackController(
+            audioOutput,
             clock,
-            _audioFeeder,
-            _frameResolver,
+            audioFeeder,
+            frameResolver,
             compositor,
-            () => _session.PublishedSnapshot);
+            () => session.PublishedSnapshot);
+
+        lock (_engineLifecycleLock)
+        {
+            if (_shuttingDown)
+            {
+                playback.Dispose();
+                compositor.Dispose();
+                frameResolver.Dispose();
+                framePool.Dispose();
+                audioFeeder.Dispose();
+                audioReaders.Dispose();
+                audioOutput.Dispose();
+                return null;
+            }
+
+            _audioOutput = audioOutput;
+            _audioReaders = audioReaders;
+            _audioFeeder = audioFeeder;
+            _framePool = framePool;
+            _frameResolver = frameResolver;
+            _compositor = compositor;
+            _playback = playback;
+            return playback;
+        }
     }
 
     private void WireGlobalExceptionHandlers()

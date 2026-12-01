@@ -253,6 +253,7 @@ internal static class Program
         stack.BeginTransaction("Drag benchmark");
         double totalMs = 0.0;
         double maxMs = 0.0;
+        int maxFrame = 0;
         for (int f = 0; f < 120; f++)
         {
             timeline.PixelsPerFrame = f < 40 ? 0.22 : (f < 80 ? 2.5 : 0.8);
@@ -267,12 +268,12 @@ internal static class Program
 
             double ms = sw.Elapsed.TotalMilliseconds;
             totalMs += ms;
-            if (ms > maxMs) maxMs = ms;
+            if (ms > maxMs) { maxMs = ms; maxFrame = f; }
         }
         stack.CancelTransaction();
 
         double avgMs = totalMs / 120.0;
-        Console.WriteLine($"M3 Bench 200-clip TimelineControl (1400x260 Skia Render): AvgMs={avgMs:F2}, MaxMs={maxMs:F2}, EstFps={1000.0 / avgMs:F1}");
+        Console.WriteLine($"M3 Bench 200-clip TimelineControl (1400x260 Skia Render): AvgMs={avgMs:F2}, MaxMs={maxMs:F2} (frame={maxFrame}), EstFps={1000.0 / avgMs:F1}");
 
         // Verify TimelineMediaCache enforces bounded LRU eviction + clean disposal
         using var mediaCache = new TimelineMediaCache(

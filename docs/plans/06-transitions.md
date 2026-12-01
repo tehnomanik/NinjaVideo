@@ -72,6 +72,16 @@ used by preview **and** export.
 - Budget: blending adds ≤ 1 ms/frame at 540p; prefetcher keeps both clips'
   decoders warm through the window (both clips count as "active" — see the
   decoder lifecycle window in 04).
+- **Edge fade interaction (compounding)**: `FadeOut` on `left` and `FadeIn` on
+  `right` continue to evaluate independently from nominal `TrackStart` /
+  `TrackEnd` inside an active transition `[C − D/2, C + D/2)`:
+  - If `left` has `FadeOut > 0`, its opacity/audio fade reaches `0` at cut `C`
+    and remains `0` across `[C, C + D/2)` while `left`'s tail handle advances
+    (so the second half blends black/silence with `right`).
+  - If `right` has `FadeIn > 0`, its opacity fades from `C` onward (`rel ≥ 0`)
+    while its audio fade clamps to `0` prior to `C` (`rel < 0`).
+  - Clear overlapping edge fades (`FadeOut`/`FadeIn = 0`) when a pure
+    tail-to-head dissolve across the entire window is desired.
 
 ## Determinism
 

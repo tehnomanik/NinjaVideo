@@ -339,6 +339,94 @@ public class CommandPropertyTests
         Assert.Throws<InvalidOperationException>(() => stack.Execute(new RemoveTrackCommand(v1Id)));
     }
 
+    [Fact]
+    public void TransitionHandles_MissingHandleRejection_ProducesActionableMessages_AndPreservesReferentialIntegrity()
+    {
+        var doc = CreateSeededDocument();
+        var stack = new CommandStack(doc);
+        var fps = doc.Settings.Fps;
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video).Id;
+        var a1 = doc.Tracks.First(t => t.Kind == TrackKind.Audio).Id;
+        var vAsset = doc.Assets.First(a => a.Kind == MediaKind.Video); // 1800 frames
+        var aAsset = doc.Assets.First(a => a.Kind == MediaKind.Audio);
+
+        var leftId = Guid.NewGuid();
+        var rightId = Guid.NewGuid();
+        // Left ends right at asset duration (0 tail handle!); right starts at SourceIn = 0 (0 head handle!)
+        stack.Execute(new AddClipCommand(new Clip(
+            leftId, vAsset.Id, v1, TimeCode.FromFrames(1740, fps), TimeCode.FromFrames(60, fps),
+            TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        stack.Execute(new AddClipCommand(new Clip(
+            rightId, vAsset.Id, v1, TimeCode.Zero, TimeCode.FromFrames(60, fps),
+            TimeCode.FromFrames(60, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        var trNoTail = new Transition(Guid.NewGuid(), v1, leftId, rightId, TransitionType.CrossFade, TimeCode.FromFrames(20, fps));
+        var exTail = Assert.Throws<InvalidOperationException>(() => stack.Execute(new AddTransitionCommand(trNoTail)));
+        Assert.Contains("before the cut", exTail.Message);
+
+        // Give left clip plenty of tail handle (trim right edge back to end at frame 1700), keep right head handle = 0
+        stack.Execute(new TrimClipCommand(leftId, TrimLeftEdge: false, TimeCode.FromFrames(-20, fps), Ripple: true));
+        var trNoHead = new Transition(Guid.NewGuid(), v1, leftId, rightId, TransitionType.CrossFade, TimeCode.FromFrames(20, fps));
+        var exHead = Assert.Throws<InvalidOperationException>(() => stack.Execute(new AddTransitionCommand(trNoHead)));
+        Assert.Contains("after the cut", exHead.Message);
+
+        // Give right clip 30 frames of head handle -> AddTransition succeeds cleanly
+        stack.Execute(new TrimClipCommand(rightId, TrimLeftEdge: true, TimeCode.FromFrames(30, fps), Ripple: false));
+        stack.Execute(new MoveClipCommand(rightId, v1, TimeCode.FromFrames(40, fps)));
+
+        var validTr = new Transition(Guid.NewGuid(), v1, leftId, rightId, TransitionType.CrossFade, TimeCode.FromFrames(20, fps));
+        stack.Execute(new AddTransitionCommand(validTr));
+        Assert.Single(stack.Document.Transitions);
+
+        // Audio track rejects non-CrossFade
+        var aL = Guid.NewGuid();
+        var aR = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(aL, aAsset.Id, a1, TimeCode.Zero, TimeCode.FromFrames(60, fps), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        stack.Execute(new AddClipCommand(new Clip(aR, aAsset.Id, a1, TimeCode.FromFrames(30, fps), TimeCode.FromFrames(60, fps), TimeCode.FromFrames(60, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        var badAudioTr = new Transition(Guid.NewGuid(), a1, aL, aR, TransitionType.WipeLeft, TimeCode.FromFrames(16, fps));
+        var exAudio = Assert.Throws<InvalidOperationException>(() => stack.Execute(new AddTransitionCommand(badAudioTr)));
+        Assert.Contains("Audio tracks only support CrossFade", exAudio.Message);
+
+        // Splitting left clip OUTSIDE transition region [30, 50) at frame 15 preserves & repoints transition to new right clip
+        var splitRightId = Guid.NewGuid();
+        stack.Execute(new SplitClipCommand(leftId, TimeCode.FromFrames(15, fps), splitRightId));
+        var repointedTr = Assert.Single(stack.Document.Transitions);
+        Assert.Equal(splitRightId, repointedTr.LeftClipId);
+        Assert.Equal(rightId, repointedTr.RightClipId);
+
+        // Extend rightId to [40, 100), split outside [30, 50) at frame 70, add second transition [65, 75), then split middle clip at frame 60
+        stack.Execute(new TrimClipCommand(rightId, TrimLeftEdge: false, TimeCode.FromFrames(30, fps), Ripple: false));
+        var clip3Id = Guid.NewGuid();
+        stack.Execute(new SplitClipCommand(rightId, TimeCode.FromFrames(70, fps), clip3Id));
+        Assert.Single(stack.Document.Transitions);
+
+        var secondTr = new Transition(Guid.NewGuid(), v1, rightId, clip3Id, TransitionType.DipToBlack, TimeCode.FromFrames(10, fps));
+        stack.Execute(new AddTransitionCommand(secondTr));
+        Assert.Equal(2, stack.Document.Transitions.Length);
+
+        var midRightId = Guid.NewGuid();
+        stack.Execute(new SplitClipCommand(rightId, TimeCode.FromFrames(60, fps), midRightId));
+        Assert.Equal(2, stack.Document.Transitions.Length);
+        Assert.Contains(stack.Document.Transitions, t => t.Id == validTr.Id && t.LeftClipId == splitRightId && t.RightClipId == rightId);
+        Assert.Contains(stack.Document.Transitions, t => t.Id == secondTr.Id && t.LeftClipId == midRightId && t.RightClipId == clip3Id);
+
+        // Undo splits restores exact original single-transition topology
+        stack.Undo(); // undo midRight split
+        Assert.Equal(2, stack.Document.Transitions.Length);
+        stack.Undo(); // undo secondTr add
+        stack.Undo(); // undo clip3 split
+        stack.Undo(); // undo right extend
+        stack.Undo(); // undo splitRight split
+        var restoredTr = Assert.Single(stack.Document.Transitions);
+        Assert.Equal(leftId, restoredTr.LeftClipId);
+
+        // Splitting INSIDE transition region [30, 50) at frame 35 removes dependent transition; Undo restores it
+        stack.Execute(new SplitClipCommand(leftId, TimeCode.FromFrames(35, fps), Guid.NewGuid()));
+        Assert.Empty(stack.Document.Transitions);
+        stack.Undo();
+        Assert.Single(stack.Document.Transitions);
+    }
+
     private static TimelineDocument CreateSeededDocument()
     {
         var baseDoc = TimelineDocument.CreateDefault();

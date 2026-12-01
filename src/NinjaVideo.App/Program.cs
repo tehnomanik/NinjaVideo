@@ -24,6 +24,19 @@ internal static class Program
                 SmokeOutputPath = arg["--smoke-startup=".Length..];
             }
         }
+        if (SmokeStartupMode)
+        {
+            var watchdog = new Thread(() =>
+            {
+                Thread.Sleep(TimeSpan.FromSeconds(10));
+                Environment.Exit(2);
+            })
+            {
+                IsBackground = true,
+                Name = "SmokeStartupWatchdog"
+            };
+            watchdog.Start();
+        }
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }
 

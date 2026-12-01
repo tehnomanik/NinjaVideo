@@ -52,3 +52,16 @@ Measurements recorded on the local Windows x64 development machine (`.NET 10.0.5
 | Transaction drag collapse & `ESC` cancel | 1 undo step; exact restore on cancel | **Pass** | Verified by `PreviewInTransaction_AvoidsCumulativeRippleDrift_CommitsAsSingleUndo_AndCancelsCleanly` |
 | Live edit during playback adoption | ≤ 100 ms, 0 audio drops | **Pass (0 dropouts)** | Headless null-device check (`PlaybackController_LiveTransactionEdit_AdoptsNewSnapshotWithin100msWithoutDropouts`); real-device run pending human verification |
 | Randomized M3 edit sequences + save/reload | Byte-identical roundtrip & invariants valid | **Pass (58/58 tests)** | Verified by `RandomM3Edits_SaveAndReload_PreservesExactDocumentAndInvariants` + 500-cmd × 3-seed property tests |
+
+## M4 — Transitions
+
+| Criterion / Check | Target | Measured | Notes |
+|---|---|---|---|
+| Cold start with M4 UI (`--smoke-startup`, Release) | < 1,500 ms | **1,240.8 ms** | Measured from `Program.Main` entry to `MainWindow.Opened` |
+| 200-clip `TimelineControl` Skia render (`NinjaVideo.SoakTests --bench-m3`, 1400×260) | ≤ 8.0 ms (≥ 60 fps sustained) | **3.51 ms avg (~285.1 fps), max 10.63 ms** | Added transition bracket hit-testing/overlay + cached per-frame `_clipsById` dictionary (`CachedThumbnailCount=16/16`) |
+| 540p `TransitionBlender.Blend` CPU SIMD cost (`CrossFade`, `DipToBlack`, `DipToWhite`, `WipeLeft`, `WipeRight`) | ≤ 1.0 ms/frame, deterministic | **Pass (≤ 1.0 ms/frame; 49 ms total test runtime)** | `System.Numerics.Vector<byte>`/`Vector<ushort>` vectorized blending verified in `TransitionBlender_AllFiveTypes_DeterministicAndUnderOneMillisecondAt540p` |
+| Compositor edge continuity across `[C - D/2, C + D/2)` boundaries | Bit-identical to non-transition render outside window & at endpoints | **Pass** | Verified in `Compositor_TransitionEdgeContinuity_MatchesNoTransitionRenderAtBoundaries` (prevents `D/2` boundary jump) |
+| Audio equal-power crossfade & `MuteSourceAudio` exclusion | Within ±0.5 dB at `p = 0.5`; muted source excluded | **Pass** | Verified in `TransitionAudioCrossfade_EqualPowerAtMidpointWithinHalfDb_AndMuteSourceAudioExcluded` using orthogonal 440 Hz sin/cos sources |
+| Handle validation, actionable rejection & cascade cleanup | Actionable handle shortage message; invalid transitions pruned on clip changes | **Pass** | Verified in `TransitionHandles_MissingHandleRejection_ProducesActionableMessages_AndPreservesReferentialIntegrity` + infinite handles for image clips |
+| Dual-partner prefetcher window across `[tw0 - 2s, tw1)` | Both `Left` and `Right` cached across cut with zero dropped frames | **Pass** | Verified in `PreviewFrameResolver_TransitionPrefetch_WarmsBothPartnersAcrossCut` |
+| Automated solution test suites (Release) | 100% passing | **65/65 tests passed** (`Core.Tests` 34/34, `GoldenTests` 9/9, `Media.Tests` 15/15, `Audio.Tests` 7/7) | Headless/null-device CI verification; interactive UI gestures & real audio-device playback require manual verification |

@@ -14,6 +14,9 @@ public interface ITimelineEditHost
     void PreviewMoveClip(Guid clipId, Guid targetTrackId, TimeCode newTrackStart, bool ripple);
     void PreviewTrimClip(Guid clipId, bool trimLeftEdge, TimeCode delta, bool ripple);
     void PreviewSetClipFades(Guid clipId, TimeCode fadeIn, TimeCode fadeOut);
+    void PreviewSetTransition(Guid transitionId, TransitionType type, TimeCode duration);
+    bool TryAddTransitionOnCut(Guid leftClipId, Guid rightClipId, TransitionType type);
+    void NotifyStatusHint(string message);
     void CommitTransaction();
     void CancelTransaction();
 }
@@ -58,6 +61,12 @@ public sealed class TimelineControl : Control
             null,
             defaultBindingMode: Avalonia.Data.BindingMode.TwoWay);
 
+    public static readonly StyledProperty<Guid?> SelectedTransitionIdProperty =
+        AvaloniaProperty.Register<TimelineControl, Guid?>(
+            nameof(SelectedTransitionId),
+            null,
+            defaultBindingMode: Avalonia.Data.BindingMode.TwoWay);
+
     public static readonly StyledProperty<bool> IsSnapEnabledProperty =
         AvaloniaProperty.Register<TimelineControl, bool>(
             nameof(IsSnapEnabled),
@@ -94,7 +103,9 @@ public sealed class TimelineControl : Control
     private static readonly IBrush FadeShadeBrush = new SolidColorBrush(Color.Parse("#880B0D12"));
     private static readonly IBrush WaveformBrush = new SolidColorBrush(Color.Parse("#8CE4C2"));
     private static readonly IBrush WaveformPenBrush = new SolidColorBrush(Color.Parse("#6BD1AC"));
-    private static readonly IBrush TransitionBrush = new SolidColorBrush(Color.Parse("#B3F5B041"));
+    private static readonly IBrush TransitionBrush = new SolidColorBrush(Color.Parse("#4DFF9800"));
+    private static readonly IBrush TransitionOverlapDimBrush = new SolidColorBrush(Color.Parse("#48000000"));
+    private static readonly IBrush TransitionTextBrush = new SolidColorBrush(Color.Parse("#FFE0A3"));
     private static readonly IBrush EmptyHintBrush = new SolidColorBrush(Color.Parse("#6E7787"));
     private static readonly IBrush TickTextBrush = new SolidColorBrush(Color.Parse("#9AA4B5"));
     private static readonly IBrush ClipLabelBrush = new SolidColorBrush(Color.Parse("#F0F4FA"));
@@ -111,6 +122,8 @@ public sealed class TimelineControl : Control
     private static readonly IPen RulerBorderPen = new Pen(new SolidColorBrush(Color.Parse("#2C313C")), 1);
     private static readonly IPen ClipBorderPen = new Pen(new SolidColorBrush(Color.Parse("#4C6280")), 1);
     private static readonly IPen SelectedClipPen = new Pen(new SolidColorBrush(Color.Parse("#63B3FF")), 2);
+    private static readonly IPen TransitionBracketPen = new Pen(new SolidColorBrush(Color.Parse("#F59E0B")), 1.5);
+    private static readonly IPen SelectedTransitionPen = new Pen(new SolidColorBrush(Color.Parse("#FCD34D")), 2);
     private static readonly IPen TrimHoverPen = new Pen(SelectionHandleBrush, 3);
     private static readonly IPen SnapGuidePen = new Pen(SnapGuideBrush, 1.5);
     private static readonly IPen WaveformStrokePen = new Pen(WaveformPenBrush, 1.2);
@@ -164,6 +177,9 @@ public sealed class TimelineControl : Control
     {
         None,
         Ruler,
+        TransitionEdgeL,
+        TransitionEdgeR,
+        TransitionBody,
         ClipBody,
         ClipEdgeL,
         ClipEdgeR,
@@ -181,12 +197,15 @@ public sealed class TimelineControl : Control
         TrimLeft,
         TrimRight,
         FadeIn,
-        FadeOut
+        FadeOut,
+        ResizeTransition
     }
 
     private readonly Dictionary<Guid, Clip[]> _clipsByTrack = new();
+    private readonly Dictionary<Guid, Clip> _clipsById = new();
     private readonly Dictionary<Guid, MediaAsset> _assetsById = new();
     private readonly Dictionary<Guid, Track> _tracksById = new();
+    private readonly Dictionary<Guid, Rect> _trackRects = new();
     private readonly Dictionary<string, LinkedListNode<(string Key, FormattedText Text)>> _textCache = new(StringComparer.Ordinal);
     private readonly LinkedList<(string Key, FormattedText Text)> _textLru = new();
     private readonly Dictionary<WaveformGeoKey, LinkedListNode<(WaveformGeoKey Key, StreamGeometry Geo)>> _waveformGeoCache = new();
@@ -195,8 +214,11 @@ public sealed class TimelineControl : Control
     private DragMode _dragMode;
     private HitKind _hoverKind;
     private Guid? _hoverClipId;
+    private Guid? _hoverTransitionId;
     private double? _hoverPointerX;
     private TimeCode? _snapGuideTime;
+    private Guid? _dropCutTrackId;
+    private TimeCode? _dropCutTime;
 
     // Active drag state
     private double _dragStartX;
@@ -205,6 +227,9 @@ public sealed class TimelineControl : Control
     private Clip? _dragInitialClip;
     private MediaAsset? _dragAsset;
     private Track? _dragInitialTrack;
+    private Transition? _dragInitialTransition;
+    private long _dragTransCutFlicks;
+    private long _dragTransMaxFrames;
     private TimeCode[] _dragSnapCandidates = Array.Empty<TimeCode>();
     private bool _dragTransactionOpen;
 
@@ -216,6 +241,7 @@ public sealed class TimelineControl : Control
             PixelsPerFrameProperty,
             ScrollOffsetSecondsProperty,
             SelectedClipIdProperty,
+            SelectedTransitionIdProperty,
             IsSnapEnabledProperty,
             IsRippleModeProperty,
             VerticalScrollOffsetProperty);
@@ -227,6 +253,7 @@ public sealed class TimelineControl : Control
         Focusable = true;
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DragOverEvent, OnDragOver);
+        AddHandler(DragDrop.DragLeaveEvent, OnDragLeave);
         AddHandler(DragDrop.DropEvent, OnDrop);
         RebuildDocumentIndex(Document);
     }
@@ -237,7 +264,7 @@ public sealed class TimelineControl : Control
     public event Action? ScrubStarted;
     public event Action<TimeCode>? Scrubbed;
     public event Action? ScrubEnded;
-    public event Action<Guid?, Guid, TimeCode, PointerPressedEventArgs>? ContextMenuRequested;
+    public event Action<Guid?, Guid?, Guid?, Guid?, Guid, TimeCode, PointerPressedEventArgs>? ContextMenuRequested;
 
     public TimelineDocument Document
     {
@@ -267,6 +294,12 @@ public sealed class TimelineControl : Control
     {
         get => GetValue(SelectedClipIdProperty);
         set => SetValue(SelectedClipIdProperty, value);
+    }
+
+    public Guid? SelectedTransitionId
+    {
+        get => GetValue(SelectedTransitionIdProperty);
+        set => SetValue(SelectedTransitionIdProperty, value);
     }
 
     public bool IsSnapEnabled
@@ -324,6 +357,7 @@ public sealed class TimelineControl : Control
     private void RebuildDocumentIndex(TimelineDocument doc)
     {
         _clipsByTrack.Clear();
+        _clipsById.Clear();
         _assetsById.Clear();
         _tracksById.Clear();
 
@@ -339,6 +373,7 @@ public sealed class TimelineControl : Control
 
         foreach (var c in doc.Clips)
         {
+            _clipsById[c.Id] = c;
             if (temp.TryGetValue(c.TrackId, out var list))
                 list.Add(c);
         }
@@ -376,6 +411,7 @@ public sealed class TimelineControl : Control
         _dragInitialClip = null;
         _dragAsset = null;
         _dragInitialTrack = null;
+        _dragInitialTransition = null;
         _snapGuideTime = null;
         Cursor = Cursor.Default;
 
@@ -412,24 +448,50 @@ public sealed class TimelineControl : Control
             return;
         }
 
-        var hit = HitTest(pos, out var hitClip, out var hitTrack);
+        var hit = HitTest(pos, out var hitClip, out var hitTransition, out var hitTrack);
 
         if (pt.Properties.IsRightButtonPressed)
         {
-            if (hitClip is not null)
+            if (hitTransition is not null)
+            {
+                SelectedTransitionId = hitTransition.Id;
+                SelectedClipId = null;
+            }
+            else if (hitClip is not null)
+            {
                 SelectedClipId = hitClip.Id;
+                SelectedTransitionId = null;
+            }
+
+            FindNearestCutOnTrack(hitTrack, pos.X, thresholdPx: 14.0, out var cutLeft, out var cutRight);
             var t = XToQuantizedTime(pos.X);
-            ContextMenuRequested?.Invoke(hitClip?.Id, hitTrack?.Id ?? Guid.Empty, t, e);
+            ContextMenuRequested?.Invoke(hitClip?.Id, hitTransition?.Id, cutLeft?.Id, cutRight?.Id, hitTrack?.Id ?? Guid.Empty, t, e);
             e.Handled = true;
             return;
         }
 
         if (!pt.Properties.IsLeftButtonPressed) return;
 
+        // Double-click near a cut without an existing transition adds default CrossFade (FPS/2)
+        if (e.ClickCount == 2 && hitTransition is null && hitTrack is not null && !hitTrack.Locked && EditHost is not null)
+        {
+            if (FindNearestCutOnTrack(hitTrack, pos.X, thresholdPx: 10.0, out var cutL, out var cutR) && cutL is not null && cutR is not null)
+            {
+                if (EditHost.TryAddTransitionOnCut(cutL.Id, cutR.Id, TransitionType.CrossFade))
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
         if (hit == HitKind.Ruler || hit == HitKind.EmptyTrack || hit == HitKind.None)
         {
             if (hit != HitKind.Ruler)
+            {
                 SelectedClipId = null;
+                SelectedTransitionId = null;
+            }
 
             _dragMode = DragMode.Scrub;
             ScrubStarted?.Invoke();
@@ -441,9 +503,42 @@ public sealed class TimelineControl : Control
             return;
         }
 
+        if (hitTransition is not null && hitTrack is not null)
+        {
+            SelectedTransitionId = hitTransition.Id;
+            SelectedClipId = null;
+
+            if (hitTrack.Locked || EditHost is null)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            if (hit is HitKind.TransitionEdgeL or HitKind.TransitionEdgeR)
+            {
+                var leftClip = Document.Clips.FirstOrDefault(c => c.Id == hitTransition.LeftClipId);
+                var rightClip = Document.Clips.FirstOrDefault(c => c.Id == hitTransition.RightClipId);
+                if (leftClip is not null && rightClip is not null)
+                {
+                    _dragMode = DragMode.ResizeTransition;
+                    _dragInitialTransition = hitTransition;
+                    _dragTransCutFlicks = leftClip.TrackEnd.Flicks;
+                    _dragTransMaxFrames = TransitionHandles.ComputeMaxFrames(Document, leftClip, rightClip);
+                    _dragStartX = pos.X;
+                    EditHost.BeginTransaction("Resize transition");
+                    _dragTransactionOpen = true;
+                    e.Pointer.Capture(this);
+                }
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         if (hitClip is null || hitTrack is null) return;
 
         SelectedClipId = hitClip.Id;
+        SelectedTransitionId = null;
 
         if (hitTrack.Locked || EditHost is null)
         {
@@ -518,6 +613,37 @@ public sealed class TimelineControl : Control
             var t = XToQuantizedTime(pos.X);
             Playhead = t;
             Scrubbed?.Invoke(t);
+            e.Handled = true;
+            return;
+        }
+
+        if (_dragMode == DragMode.ResizeTransition && _dragInitialTransition is not null && EditHost is not null)
+        {
+            var fps = Document.Settings.Fps;
+            double cutX = TimeToX(new TimeCode(_dragTransCutFlicks));
+            double halfSec = Math.Abs(pos.X - cutX) / PixelsPerSecond;
+            long desiredFrames = Math.Max(2, (long)Math.Round(halfSec * 2.0 * fps.ToDouble()));
+            long maxFrames = Math.Max(2, _dragTransMaxFrames);
+            long clampedFrames = Math.Min(desiredFrames, maxFrames);
+
+            if (desiredFrames > _dragTransMaxFrames)
+            {
+                EditHost.NotifyStatusHint($"Transition limited to {_dragTransMaxFrames} frames by available media handles");
+            }
+            else
+            {
+                EditHost.NotifyStatusHint($"Transition: {clampedFrames} frames");
+            }
+
+            try
+            {
+                EditHost.PreviewSetTransition(_dragInitialTransition.Id, _dragInitialTransition.Type, TimeCode.FromFrames(clampedFrames, fps));
+            }
+            catch
+            {
+            }
+
+            InvalidateVisual();
             e.Handled = true;
             return;
         }
@@ -634,17 +760,19 @@ public sealed class TimelineControl : Control
             return;
         }
 
-        // Hover tracking for cursor, trim handles, and scrub shadow
-        var nextHit = HitTest(pos, out var hoverClip, out var hoverTrack);
+        // Hover tracking for cursor, trim handles, transition brackets, and scrub shadow
+        var nextHit = HitTest(pos, out var hoverClip, out var hoverTrans, out var hoverTrack);
         _hoverKind = nextHit;
         _hoverClipId = hoverClip?.Id;
+        _hoverTransitionId = hoverTrans?.Id;
         _hoverPointerX = (nextHit == HitKind.Ruler || nextHit == HitKind.EmptyTrack) ? pos.X : null;
 
         bool canEditHover = hoverTrack is null || !hoverTrack.Locked;
         Cursor = !canEditHover ? Cursor.Default : nextHit switch
         {
-            HitKind.ClipEdgeL or HitKind.ClipEdgeR or HitKind.ClipFadeL or HitKind.ClipFadeR => new Cursor(StandardCursorType.SizeWestEast),
-            HitKind.ClipBody => new Cursor(StandardCursorType.Hand),
+            HitKind.ClipEdgeL or HitKind.ClipEdgeR or HitKind.ClipFadeL or HitKind.ClipFadeR
+                or HitKind.TransitionEdgeL or HitKind.TransitionEdgeR => new Cursor(StandardCursorType.SizeWestEast),
+            HitKind.ClipBody or HitKind.TransitionBody => new Cursor(StandardCursorType.Hand),
             _ => Cursor.Default
         };
 
@@ -658,6 +786,7 @@ public sealed class TimelineControl : Control
         {
             _hoverKind = HitKind.None;
             _hoverClipId = null;
+            _hoverTransitionId = null;
             _hoverPointerX = null;
             Cursor = Cursor.Default;
             InvalidateVisual();
@@ -680,6 +809,7 @@ public sealed class TimelineControl : Control
         _dragInitialClip = null;
         _dragAsset = null;
         _dragInitialTrack = null;
+        _dragInitialTransition = null;
         _snapGuideTime = null;
         e.Pointer.Capture(null);
 
@@ -734,11 +864,45 @@ public sealed class TimelineControl : Control
         {
             e.DragEffects = DragDropEffects.Copy;
             e.Handled = true;
+            return;
+        }
+
+        if (e.Data.Contains("NinjaVideo.Transition"))
+        {
+            var pos = e.GetPosition(this);
+            var track = FindTrackAtY(pos.Y);
+            if (track is not null && !track.Locked && FindNearestCutOnTrack(track, pos.X, thresholdPx: 28.0, out var cutL, out _) && cutL is not null)
+            {
+                _dropCutTrackId = track.Id;
+                _dropCutTime = cutL.TrackEnd;
+                e.DragEffects = DragDropEffects.Copy;
+            }
+            else
+            {
+                _dropCutTrackId = null;
+                _dropCutTime = null;
+                e.DragEffects = DragDropEffects.None;
+            }
+            InvalidateVisual();
+            e.Handled = true;
+        }
+    }
+
+    private void OnDragLeave(object? sender, DragEventArgs e)
+    {
+        if (_dropCutTrackId.HasValue)
+        {
+            _dropCutTrackId = null;
+            _dropCutTime = null;
+            InvalidateVisual();
         }
     }
 
     private void OnDrop(object? sender, DragEventArgs e)
     {
+        _dropCutTrackId = null;
+        _dropCutTime = null;
+
         if (e.Data.Get("NinjaVideo.AssetId") is string idStr && Guid.TryParse(idStr, out var assetId))
         {
             var pos = e.GetPosition(this);
@@ -746,12 +910,73 @@ public sealed class TimelineControl : Control
             var trackId = HitTestTrackId(pos.Y);
             AssetDropped?.Invoke(assetId, trackId, dropTime);
             e.Handled = true;
+            return;
+        }
+
+        if (e.Data.Get("NinjaVideo.Transition") is string typeStr &&
+            Enum.TryParse<TransitionType>(typeStr, out var trType) &&
+            EditHost is not null)
+        {
+            var pos = e.GetPosition(this);
+            var track = FindTrackAtY(pos.Y);
+            if (track is not null && !track.Locked &&
+                FindNearestCutOnTrack(track, pos.X, thresholdPx: 28.0, out var cutL, out var cutR) &&
+                cutL is not null && cutR is not null)
+            {
+                EditHost.TryAddTransitionOnCut(cutL.Id, cutR.Id, trType);
+            }
+            else
+            {
+                EditHost.NotifyStatusHint("Drop the transition directly onto a cut between two adjacent clips");
+            }
+            InvalidateVisual();
+            e.Handled = true;
         }
     }
 
-    private HitKind HitTest(Point pos, out Clip? hitClip, out Track? hitTrack)
+    private Track? FindTrackAtY(double y)
+    {
+        if (y < RulerHeight) return null;
+        double curY = RulerHeight - VerticalScrollOffset;
+        foreach (var track in Document.Tracks)
+        {
+            if (y >= curY && y < curY + track.HeightPx)
+                return track;
+            curY += track.HeightPx;
+        }
+        return null;
+    }
+
+    private bool FindNearestCutOnTrack(Track? track, double pointerX, double thresholdPx, out Clip? leftClip, out Clip? rightClip)
+    {
+        leftClip = null;
+        rightClip = null;
+        if (track is null || !_clipsByTrack.TryGetValue(track.Id, out var clips) || clips.Length < 2)
+            return false;
+
+        double bestDist = thresholdPx;
+        for (int i = 1; i < clips.Length; i++)
+        {
+            var l = clips[i - 1];
+            var r = clips[i];
+            if (l.TrackEnd != r.TrackStart) continue;
+
+            double cutX = TimeToX(l.TrackEnd);
+            double dist = Math.Abs(pointerX - cutX);
+            if (dist <= bestDist)
+            {
+                bestDist = dist;
+                leftClip = l;
+                rightClip = r;
+            }
+        }
+        return leftClip is not null;
+    }
+
+    private HitKind HitTest(Point pos, out Clip? hitClip, out Transition? hitTransition, out Track? hitTrack)
     {
         hitClip = null;
+        hitTransition = null;
         hitTrack = null;
 
         if (pos.Y < RulerHeight)
@@ -771,11 +996,32 @@ public sealed class TimelineControl : Control
         if (hitTrack is null)
             return HitKind.None;
 
+        // Top hit-test priority: transition brackets above clip edges/bodies
+        double pps = PixelsPerSecond;
+        foreach (var tr in Document.Transitions)
+        {
+            if (tr.TrackId != hitTrack.Id) continue;
+            if (!_clipsById.TryGetValue(tr.LeftClipId, out var lClip)) continue;
+            double cutX = TimeToX(lClip.TrackEnd);
+            double halfW = (tr.Duration.Seconds * 0.5) * pps;
+            double tx0 = cutX - halfW;
+            double tx1 = cutX + halfW;
+            if (pos.X >= tx0 - 3.0 && pos.X <= tx1 + 3.0 && pos.Y >= curY + 2 && pos.Y <= curY + hitTrack.HeightPx - 2)
+            {
+                hitTransition = tr;
+                double w = tx1 - tx0;
+                double edgeZone = Math.Min(6.0, Math.Max(2.5, w * 0.25));
+                if (pos.X <= tx0 + edgeZone) return HitKind.TransitionEdgeL;
+                if (pos.X >= tx1 - edgeZone) return HitKind.TransitionEdgeR;
+                return HitKind.TransitionBody;
+            }
+        }
+
         if (!_clipsByTrack.TryGetValue(hitTrack.Id, out var clips) || clips.Length == 0)
             return HitKind.EmptyTrack;
 
-        double timeSec = ScrollOffsetSeconds + (pos.X / PixelsPerSecond);
-        int idx = BinarySearchFirstIntersecting(clips, timeSec - (10.0 / PixelsPerSecond));
+        double timeSec = ScrollOffsetSeconds + (pos.X / pps);
+        int idx = BinarySearchFirstIntersecting(clips, timeSec - (10.0 / pps));
         for (int i = idx; i < clips.Length; i++)
         {
             var c = clips[i];
@@ -790,8 +1036,8 @@ public sealed class TimelineControl : Control
 
                 if (w >= 40.0 && pos.Y <= curY + 18.0)
                 {
-                    double fadeInX = x0 + Math.Min(w * 0.45, c.FadeIn.Seconds * PixelsPerSecond);
-                    double fadeOutX = x1 - Math.Min(w * 0.45, c.FadeOut.Seconds * PixelsPerSecond);
+                    double fadeInX = x0 + Math.Min(w * 0.45, c.FadeIn.Seconds * pps);
+                    double fadeOutX = x1 - Math.Min(w * 0.45, c.FadeOut.Seconds * pps);
                     if ((c.FadeIn > TimeCode.Zero || SelectedClipId == c.Id) && Math.Abs(pos.X - fadeInX) <= 6.0 && pos.X >= x0 + 2.0)
                         return HitKind.ClipFadeL;
                     if ((c.FadeOut > TimeCode.Zero || SelectedClipId == c.Id) && Math.Abs(pos.X - fadeOutX) <= 6.0 && pos.X <= x1 - 2.0)
@@ -925,7 +1171,8 @@ public sealed class TimelineControl : Control
         context.FillRectangle(BgBrush, new Rect(0, 0, width, height));
 
         double y = RulerHeight - VerticalScrollOffset;
-        var trackRects = new Dictionary<Guid, Rect>(doc.Tracks.Length);
+        _trackRects.Clear();
+        var trackRects = _trackRects;
         var lanesViewport = new Rect(0, RulerHeight, width, Math.Max(0, height - RulerHeight));
 
         using (context.PushClip(lanesViewport))
@@ -1037,23 +1284,73 @@ public sealed class TimelineControl : Control
                     }
                 }
 
-                // 4. Transition brackets
+                // 4. Transition brackets (dim clip overlap underneath + amber bracket + cut tick + label)
                 if (doc.Transitions.Length > 0)
                 {
-                    var clipsById = doc.Clips.ToDictionary(c => c.Id);
+                    var selectedTrId = SelectedTransitionId;
                     foreach (var tr in doc.Transitions)
                     {
                         if (!trackRects.TryGetValue(tr.TrackId, out var lane)) continue;
                         if (lane.Bottom < RulerHeight || lane.Y > height) continue;
-                        if (!clipsById.TryGetValue(tr.LeftClipId, out var leftClip)) continue;
+                        if (!_clipsById.TryGetValue(tr.LeftClipId, out var leftClip)) continue;
                         double cutX = TimeToX(leftClip.TrackEnd);
                         double halfW = (tr.Duration.Seconds * 0.5) * pps;
-                        double tx0 = Math.Max(0, cutX - halfW);
-                        double tx1 = Math.Min(width, cutX + halfW);
-                        if (tx1 > tx0)
+                        double rawTx0 = cutX - halfW;
+                        double rawTx1 = cutX + halfW;
+                        double tx0 = Math.Max(0, rawTx0);
+                        double tx1 = Math.Min(width, rawTx1);
+                        if (tx1 <= tx0) continue;
+
+                        var trRect = new Rect(tx0, lane.Y + 4, tx1 - tx0, Math.Max(8, lane.Height - 8));
+                        context.FillRectangle(TransitionOverlapDimBrush, trRect, 2.0f);
+                        context.FillRectangle(TransitionBrush, trRect, 2.0f);
+
+                        bool isTrSel = selectedTrId == tr.Id;
+                        context.DrawRectangle(isTrSel ? SelectedTransitionPen : TransitionBracketPen, trRect, 2.0f);
+
+                        if (cutX >= 0 && cutX <= width)
+                            context.DrawLine(TransitionBracketPen, new Point(cutX, trRect.Y + 2), new Point(cutX, trRect.Bottom - 2));
+
+                        if ((isTrSel || _hoverTransitionId == tr.Id) && (rawTx1 - rawTx0) >= 8.0)
                         {
-                            context.FillRectangle(TransitionBrush, new Rect(tx0, lane.Y + 4, tx1 - tx0, Math.Max(8, lane.Height - 8)), 2.0f);
+                            if (_hoverTransitionId == tr.Id && _hoverKind == HitKind.TransitionEdgeL && rawTx0 >= -2 && rawTx0 <= width + 2)
+                                context.DrawLine(TrimHoverPen, new Point(rawTx0 + 1.5, trRect.Y + 1), new Point(rawTx0 + 1.5, trRect.Bottom - 1));
+                            else if (_hoverTransitionId == tr.Id && _hoverKind == HitKind.TransitionEdgeR && rawTx1 >= -2 && rawTx1 <= width + 2)
+                                context.DrawLine(TrimHoverPen, new Point(rawTx1 - 1.5, trRect.Y + 1), new Point(rawTx1 - 1.5, trRect.Bottom - 1));
                         }
+
+                        if (trRect.Width >= 26.0)
+                        {
+                            string shortName = tr.Type switch
+                            {
+                                TransitionType.CrossFade => "CF",
+                                TransitionType.DipToBlack => "DTB",
+                                TransitionType.DipToWhite => "DTW",
+                                TransitionType.WipeLeft => "WL",
+                                TransitionType.WipeRight => "WR",
+                                _ => "T"
+                            };
+                            string trText = trRect.Width >= 54.0
+                                ? $"{shortName} {tr.Duration.TotalFrames(fps)}f"
+                                : shortName;
+                            var ft = GetCachedText(trText, UiTypeface, 9.5, TransitionTextBrush);
+                            double lx = trRect.X + Math.Max(2.0, (trRect.Width - ft.Width) * 0.5);
+                            double ly = trRect.Bottom - ft.Height - 3.0;
+                            context.DrawText(ft, new Point(lx, ly));
+                        }
+                    }
+                }
+
+                // Highlight target cut during "T" transition chip drag-over
+                if (_dropCutTrackId is { } dropTrk && _dropCutTime is { } dropT &&
+                    trackRects.TryGetValue(dropTrk, out var dropLane))
+                {
+                    double cx = TimeToX(dropT);
+                    if (cx >= 0 && cx <= width)
+                    {
+                        var dropRect = new Rect(Math.Max(0, cx - 10), dropLane.Y + 3, 20, Math.Max(10, dropLane.Height - 6));
+                        context.FillRectangle(TransitionBrush, dropRect, 3.0f);
+                        context.DrawRectangle(SelectedTransitionPen, dropRect, 3.0f);
                     }
                 }
             }

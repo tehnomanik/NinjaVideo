@@ -160,6 +160,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     private Guid? _selectedClipId;
 
     [ObservableProperty]
+    private Guid? _selectedTransitionId;
+
+    [ObservableProperty]
     private TimeCode _playhead = TimeCode.Zero;
 
     [ObservableProperty]
@@ -371,12 +374,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         NotifyInspectorChanged();
     }
 
+    partial void OnSelectedTransitionIdChanged(Guid? value)
+    {
+        NotifyInspectorChanged();
+    }
+
     private void OnSessionStateChanged()
     {
         Document = _session.Document;
         if (SelectedClipId.HasValue && !Document.Clips.Any(c => c.Id == SelectedClipId.Value))
         {
             SelectedClipId = null;
+        }
+        if (SelectedTransitionId.HasValue && !Document.Transitions.Any(t => t.Id == SelectedTransitionId.Value))
+        {
+            SelectedTransitionId = null;
         }
         _playback?.NotifySnapshotChanged();
         RebuildTrackHeaders();
@@ -398,8 +410,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         ? Document.Clips.FirstOrDefault(c => c.Id == SelectedClipId.Value)
         : null;
 
+    public Transition? SelectedTransition => SelectedTransitionId.HasValue
+        ? Document.Transitions.FirstOrDefault(t => t.Id == SelectedTransitionId.Value)
+        : null;
+
     public bool HasSelectedClip => SelectedClip is not null;
-    public bool IsProjectInspectorVisible => !HasSelectedClip;
+    public bool HasSelectedTransition => SelectedTransition is not null;
+    public bool HasSelectedTimelineItem => HasSelectedClip || HasSelectedTransition;
+    public bool IsProjectInspectorVisible => !HasSelectedClip && !HasSelectedTransition;
 
     public string SelectedClipName
     {
@@ -525,13 +543,112 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         }
     }
 
+    private static readonly TransitionType[] VideoTransitionTypes =
+    [
+        TransitionType.CrossFade,
+        TransitionType.DipToBlack,
+        TransitionType.DipToWhite,
+        TransitionType.WipeLeft,
+        TransitionType.WipeRight
+    ];
+
+    private static readonly TransitionType[] AudioTransitionTypes =
+    [
+        TransitionType.CrossFade
+    ];
+
+    public IReadOnlyList<TransitionType> AvailableTransitionTypes
+    {
+        get
+        {
+            if (SelectedTransition is { } tr)
+            {
+                var track = Document.Tracks.FirstOrDefault(t => t.Id == tr.TrackId);
+                if (track?.Kind == TrackKind.Audio)
+                    return AudioTransitionTypes;
+            }
+            return VideoTransitionTypes;
+        }
+    }
+
+    public TransitionType SelectedTransitionType
+    {
+        get => SelectedTransition?.Type ?? TransitionType.CrossFade;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedTransition is not { } tr) return;
+            if (IsTrackLocked(tr.TrackId) || value == tr.Type) return;
+            try
+            {
+                _session.Commands.Execute(new SetTransitionCommand(tr.Id, value, tr.Duration));
+                StatusMessage = $"Transition set to {value}";
+            }
+            catch (InvalidOperationException ex)
+            {
+                ShowToast(ex.Message);
+                NotifyInspectorChanged();
+            }
+        }
+    }
+
+    public decimal? SelectedTransitionDurationFrames
+    {
+        get => SelectedTransition is { } tr ? tr.Duration.TotalFrames(Document.Settings.Fps) : 15m;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedTransition is not { } tr || value is null) return;
+            if (IsTrackLocked(tr.TrackId)) return;
+            long frames = Math.Max(1, (long)Math.Round(value.Value));
+            var dur = TimeCode.FromFrames(frames, Document.Settings.Fps);
+            if (dur == tr.Duration) return;
+            try
+            {
+                _session.Commands.Execute(new SetTransitionCommand(tr.Id, tr.Type, dur));
+                StatusMessage = $"Transition duration: {frames} frames";
+            }
+            catch (InvalidOperationException ex)
+            {
+                ShowToast(ex.Message);
+                NotifyInspectorChanged();
+            }
+        }
+    }
+
+    public string SelectedTransitionCutText
+    {
+        get
+        {
+            if (SelectedTransition is not { } tr) return string.Empty;
+            var track = Document.Tracks.FirstOrDefault(t => t.Id == tr.TrackId);
+            var left = Document.Clips.FirstOrDefault(c => c.Id == tr.LeftClipId);
+            string tc = left is not null ? left.TrackEnd.ToTimecodeString(Document.Settings.Fps) : "00:00:00:00";
+            return track is not null ? $"{track.Name} • Cut @ {tc}" : $"Cut @ {tc}";
+        }
+    }
+
+    public string SelectedTransitionMaxFramesText
+    {
+        get
+        {
+            if (SelectedTransition is not { } tr) return string.Empty;
+            var left = Document.Clips.FirstOrDefault(c => c.Id == tr.LeftClipId);
+            var right = Document.Clips.FirstOrDefault(c => c.Id == tr.RightClipId);
+            if (left is null || right is null) return string.Empty;
+            long maxFrames = TransitionHandles.ComputeMaxFrames(Document, left, right);
+            return $"Max {maxFrames} frames (by handles)";
+        }
+    }
+
     private void NotifyInspectorChanged()
     {
         _updatingInspectorFromDocument = true;
         try
         {
             OnPropertyChanged(nameof(SelectedClip));
+            OnPropertyChanged(nameof(SelectedTransition));
             OnPropertyChanged(nameof(HasSelectedClip));
+            OnPropertyChanged(nameof(HasSelectedTransition));
+            OnPropertyChanged(nameof(HasSelectedTimelineItem));
             OnPropertyChanged(nameof(IsProjectInspectorVisible));
             OnPropertyChanged(nameof(SelectedClipName));
             OnPropertyChanged(nameof(SelectedClipTrackName));
@@ -545,6 +662,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             OnPropertyChanged(nameof(SelectedClipFadeOutFrames));
             OnPropertyChanged(nameof(SelectedClipMuteSourceAudio));
             OnPropertyChanged(nameof(CanDetachSelectedClipAudio));
+            OnPropertyChanged(nameof(AvailableTransitionTypes));
+            OnPropertyChanged(nameof(SelectedTransitionType));
+            OnPropertyChanged(nameof(SelectedTransitionDurationFrames));
+            OnPropertyChanged(nameof(SelectedTransitionCutText));
+            OnPropertyChanged(nameof(SelectedTransitionMaxFramesText));
         }
         finally
         {
@@ -607,6 +729,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         if (clip is null) return;
         _session.PreviewInTransaction(new SetClipPropsCommand(clipId, clip.Gain, fadeIn, fadeOut, clip.MuteSourceAudio));
     }
+    void ITimelineEditHost.PreviewSetTransition(Guid transitionId, TransitionType type, TimeCode duration) =>
+        _session.PreviewInTransaction(new SetTransitionCommand(transitionId, type, duration));
+    bool ITimelineEditHost.TryAddTransitionOnCut(Guid leftClipId, Guid rightClipId, TransitionType type) =>
+        TryAddOrSwitchTransitionOnCut(leftClipId, rightClipId, type);
+    void ITimelineEditHost.NotifyStatusHint(string message) => StatusMessage = message;
     void ITimelineEditHost.CommitTransaction() => _session.CommitTransaction();
     void ITimelineEditHost.CancelTransaction() => _session.CancelTransaction();
 
@@ -1117,8 +1244,101 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
     public void DeleteSelectedWithShift(bool shiftHeld)
     {
+        if (SelectedTransition is { } tr)
+        {
+            RemoveTransitionById(tr.Id);
+            return;
+        }
         if (SelectedClip is not { } clip) return;
         DeleteClipById(clip.Id, IsRippleMode ^ shiftHeld);
+    }
+
+    [RelayCommand]
+    private void RemoveSelectedTransition()
+    {
+        if (SelectedTransition is { } tr)
+            RemoveTransitionById(tr.Id);
+    }
+
+    public bool TryAddOrSwitchTransitionOnCut(Guid leftClipId, Guid rightClipId, TransitionType type)
+    {
+        if (_session.Commands.IsInTransaction) return false;
+        var left = Document.Clips.FirstOrDefault(c => c.Id == leftClipId);
+        var right = Document.Clips.FirstOrDefault(c => c.Id == rightClipId);
+        if (left is null || right is null) return false;
+
+        var track = Document.Tracks.FirstOrDefault(t => t.Id == left.TrackId);
+        if (track is null || track.Locked)
+        {
+            ShowToast("Track is locked");
+            return false;
+        }
+
+        try
+        {
+            var existing = Document.Transitions.FirstOrDefault(t => t.LeftClipId == leftClipId && t.RightClipId == rightClipId);
+            if (existing is not null)
+            {
+                _session.Commands.Execute(new SetTransitionCommand(existing.Id, type, existing.Duration));
+                SelectedTransitionId = existing.Id;
+                SelectedClipId = null;
+                StatusMessage = $"Updated transition to {type}";
+                return true;
+            }
+
+            var fps = Document.Settings.Fps;
+            long defaultFrames = Math.Max(2, (long)Math.Round(fps.ToDouble() * 0.5));
+            var tr = new Transition(Guid.NewGuid(), track.Id, left.Id, right.Id, type, TimeCode.FromFrames(defaultFrames, fps));
+            _session.Commands.Execute(new AddTransitionCommand(tr));
+            SelectedTransitionId = tr.Id;
+            SelectedClipId = null;
+            StatusMessage = $"Added {type} transition ({defaultFrames} frames)";
+            return true;
+        }
+        catch (InvalidOperationException ex)
+        {
+            ShowToast(ex.Message);
+            StatusMessage = ex.Message;
+            return false;
+        }
+    }
+
+    public void RemoveTransitionById(Guid transitionId)
+    {
+        if (_session.Commands.IsInTransaction) return;
+        var tr = Document.Transitions.FirstOrDefault(t => t.Id == transitionId);
+        if (tr is null) return;
+        if (IsTrackLocked(tr.TrackId))
+        {
+            ShowToast("Track is locked");
+            return;
+        }
+
+        _session.Commands.Execute(new RemoveTransitionCommand(transitionId));
+        if (SelectedTransitionId == transitionId)
+            SelectedTransitionId = null;
+        StatusMessage = "Removed transition";
+    }
+
+    public void SelectTransitionForProperties(Guid transitionId)
+    {
+        SelectedTransitionId = transitionId;
+        SelectedClipId = null;
+        IsInspectorVisible = true;
+    }
+
+    public TrackKind? GetTrackKind(Guid trackId) =>
+        Document.Tracks.FirstOrDefault(t => t.Id == trackId)?.Kind;
+
+    public (Clip Left, Clip Right)? FindAdjacentPairForClip(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null) return null;
+        var right = Document.Clips.FirstOrDefault(c => c.TrackId == clip.TrackId && c.TrackStart == clip.TrackEnd);
+        if (right is not null) return (clip, right);
+        var left = Document.Clips.FirstOrDefault(c => c.TrackId == clip.TrackId && c.TrackEnd == clip.TrackStart);
+        if (left is not null) return (left, clip);
+        return null;
     }
 
     public void DeleteClipById(Guid clipId, bool ripple)

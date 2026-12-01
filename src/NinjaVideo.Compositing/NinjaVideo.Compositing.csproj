@@ -2,6 +2,7 @@
   <PropertyGroup>
     <AssemblyName>NinjaVideo.Compositing</AssemblyName>
     <RootNamespace>NinjaVideo.Compositing</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="SkiaSharp" Version="2.88.9" />

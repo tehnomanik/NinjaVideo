@@ -44,6 +44,9 @@ public readonly struct ResolvedFrame : IDisposable
 public interface IFrameResolver
 {
     ResolvedFrame ResolveVideoFrame(MediaAsset asset, TimeCode sourceTime, long snapshotVersion, bool allowStale);
+
+    ResolvedFrame ResolveVideoFrame(MediaAsset asset, TimeCode sourceTime, long snapshotVersion, bool allowStale, Guid streamKey)
+        => ResolveVideoFrame(asset, sourceTime, snapshotVersion, allowStale);
 }
 
 public interface ICompositor

@@ -655,7 +655,7 @@ public sealed record SplitClipCommand(
     TimeCode SplitTime,
     Guid NewRightClipId,
     [property: JsonIgnore] Clip? OriginalClip = null,
-    [property: JsonIgnore] ImmutableArray<Transition> RemovedTransitions = default) : ITimelineCommand
+    [property: JsonIgnore] ImmutableArray<Transition> PreviousTransitions = default) : ITimelineCommand
 {
     [JsonIgnore] public string Title => "Split clip";
 
@@ -663,10 +663,7 @@ public sealed record SplitClipCommand(
     {
         var orig = doc.Clips.FirstOrDefault(c => c.Id == ClipId)
             ?? throw new InvalidOperationException($"Clip {ClipId} not found.");
-        var removed = doc.Transitions
-            .Where(t => t.LeftClipId == ClipId || t.RightClipId == ClipId)
-            .ToImmutableArray();
-        return this with { OriginalClip = orig, RemovedTransitions = removed };
+        return this with { OriginalClip = orig, PreviousTransitions = doc.Transitions };
     }
 
     public TimelineDocument Apply(TimelineDocument doc)
@@ -710,9 +707,30 @@ public sealed record SplitClipCommand(
             doc,
             doc.Clips.Where(c => c.Id != ClipId).Append(leftClip).Append(rightClip));
 
-        var nextTransitions = doc.Transitions
-            .Where(tr => tr.LeftClipId != ClipId && tr.RightClipId != ClipId)
-            .ToImmutableArray();
+        var nextTransitionsBuilder = ImmutableArray.CreateBuilder<Transition>(doc.Transitions.Length);
+        foreach (var tr in doc.Transitions)
+        {
+            var half = tr.Duration / 2;
+            if (tr.LeftClipId == ClipId)
+            {
+                // Transition sits at clip's trailing cut; keep & repoint to rightClip unless razor cut inside [C - D/2, C) or shorter than Duration
+                if (t <= clip.TrackEnd - half && tr.Duration <= rightClip.Length)
+                    nextTransitionsBuilder.Add(tr with { LeftClipId = NewRightClipId });
+            }
+            else if (tr.RightClipId == ClipId)
+            {
+                // Transition sits at clip's leading cut; keep on leftClip (ClipId) unless razor cut inside [C, C + D/2) or shorter than Duration
+                if (t >= clip.TrackStart + half && tr.Duration <= leftClip.Length)
+                    nextTransitionsBuilder.Add(tr);
+            }
+            else
+            {
+                nextTransitionsBuilder.Add(tr);
+            }
+        }
+        var nextTransitions = CommandHelpers.PruneInvalidTransitions(
+            doc with { Transitions = nextTransitionsBuilder.ToImmutable() },
+            nextClips);
 
         var nextDoc = doc with { Clips = nextClips, Transitions = nextTransitions };
         TimelineInvariants.EnsureValid(nextDoc);
@@ -721,15 +739,12 @@ public sealed record SplitClipCommand(
 
     public TimelineDocument Revert(TimelineDocument doc)
     {
-        if (OriginalClip is null)
+        if (OriginalClip is null || PreviousTransitions.IsDefault)
             throw new InvalidOperationException("SplitClipCommand must be bound before reverting.");
         var nextClips = CommandHelpers.SortClips(
             doc,
             doc.Clips.Where(c => c.Id != ClipId && c.Id != NewRightClipId).Append(OriginalClip));
-        var nextTransitions = RemovedTransitions.IsDefaultOrEmpty
-            ? doc.Transitions
-            : doc.Transitions.AddRange(RemovedTransitions);
-        return doc with { Clips = nextClips, Transitions = nextTransitions };
+        return doc with { Clips = nextClips, Transitions = PreviousTransitions };
     }
 }
 

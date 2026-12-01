@@ -30,3 +30,38 @@ public static class TimelineSnapping
             : new SnapResult(target, false, null);
     }
 }
+
+public static class TransitionHandles
+{
+    /// <summary>
+    /// Computes the maximum valid symmetric transition duration (in project frames) allowed by
+    /// clip lengths and left tail / right head media handles.
+    /// </summary>
+    public static long ComputeMaxFrames(TimelineDocument doc, Clip left, Clip right)
+    {
+        var fps = doc.Settings.Fps;
+        var minLen = TimeCode.Min(left.Length, right.Length);
+        long maxHalfFlicks = long.MaxValue;
+
+        var leftAsset = doc.Assets.FirstOrDefault(a => a.Id == left.AssetId);
+        var rightAsset = doc.Assets.FirstOrDefault(a => a.Id == right.AssetId);
+
+        if (leftAsset is not null && leftAsset.Kind != MediaKind.Image)
+        {
+            var tailHandle = leftAsset.Duration - (left.SourceIn + left.Length);
+            maxHalfFlicks = Math.Min(maxHalfFlicks, Math.Max(0, tailHandle.Flicks));
+        }
+
+        if (rightAsset is not null && rightAsset.Kind != MediaKind.Image)
+        {
+            var headHandle = right.SourceIn;
+            maxHalfFlicks = Math.Min(maxHalfFlicks, Math.Max(0, headHandle.Flicks));
+        }
+
+        long maxFlicks = maxHalfFlicks == long.MaxValue
+            ? minLen.Flicks
+            : Math.Min(minLen.Flicks, maxHalfFlicks * 2);
+
+        return Math.Max(0, new TimeCode(maxFlicks).TotalFrames(fps));
+    }
+}

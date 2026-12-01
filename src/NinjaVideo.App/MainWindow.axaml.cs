@@ -11,6 +11,7 @@ public partial class MainWindow : Window
 {
     private Point? _binDragStart;
     private MediaBinItemViewModel? _binDragItem;
+    private Point? _transitionDragStart;
     private TrackHeaderViewModel? _resizingTrack;
     private double _trackResizeStartScreenY;
     private int _trackResizeStartHeight;
@@ -361,12 +362,75 @@ public partial class MainWindow : Window
         ViewModel.ImportFiles(paths.Where(p => !p.EndsWith(".nvp", StringComparison.OrdinalIgnoreCase)));
     }
 
-    private void OnTimelineContextMenuRequested(Guid? clipId, Guid trackId, NinjaVideo.Core.TimeCode clickTime, PointerPressedEventArgs e)
+    private void OnTransitionChipPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is not Control ctrl) return;
+        var pt = e.GetCurrentPoint(ctrl);
+        if (pt.Properties.IsLeftButtonPressed)
+            _transitionDragStart = pt.Position;
+    }
+
+    private async void OnTransitionChipPointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (_transitionDragStart is null || sender is not Control ctrl) return;
+        var pt = e.GetCurrentPoint(ctrl);
+        if (!pt.Properties.IsLeftButtonPressed)
+        {
+            _transitionDragStart = null;
+            return;
+        }
+
+        var delta = pt.Position - _transitionDragStart.Value;
+        if (Math.Abs(delta.X) < 4 && Math.Abs(delta.Y) < 4) return;
+
+        _transitionDragStart = null;
+        var data = new DataObject();
+        data.Set("NinjaVideo.Transition", NinjaVideo.Core.TransitionType.CrossFade.ToString());
+        await DragDrop.DoDragDrop(e, data, DragDropEffects.Copy);
+    }
+
+    private void OnTimelineContextMenuRequested(
+        Guid? clipId,
+        Guid? transitionId,
+        Guid? cutLeftId,
+        Guid? cutRightId,
+        Guid trackId,
+        NinjaVideo.Core.TimeCode clickTime,
+        PointerPressedEventArgs e)
     {
         if (ViewModel is null) return;
         var items = new List<object>();
 
-        if (clipId is { } cid)
+        if (transitionId is { } tid)
+        {
+            var existing = ViewModel.Document.Transitions.FirstOrDefault(t => t.Id == tid);
+            if (existing is not null)
+            {
+                bool isAudio = ViewModel.GetTrackKind(existing.TrackId) == NinjaVideo.Core.TrackKind.Audio;
+                var typeMenu = new MenuItem { Header = "Transition type ▸" };
+                var types = isAudio
+                    ? new[] { NinjaVideo.Core.TransitionType.CrossFade }
+                    : Enum.GetValues<NinjaVideo.Core.TransitionType>();
+                typeMenu.ItemsSource = types.Select(tp =>
+                {
+                    var mi = new MenuItem { Header = tp.ToString() };
+                    mi.Click += (_, _) => ViewModel.TryAddOrSwitchTransitionOnCut(existing.LeftClipId, existing.RightClipId, tp);
+                    return mi;
+                }).ToList();
+                items.Add(typeMenu);
+            }
+
+            var removeItem = new MenuItem { Header = "Remove transition (Del)" };
+            removeItem.Click += (_, _) => ViewModel.RemoveTransitionById(tid);
+            items.Add(removeItem);
+
+            items.Add(new Separator());
+
+            var propsItem = new MenuItem { Header = "Properties" };
+            propsItem.Click += (_, _) => ViewModel.SelectTransitionForProperties(tid);
+            items.Add(propsItem);
+        }
+        else if (clipId is { } cid)
         {
             var splitItem = new MenuItem
             {
@@ -394,12 +458,24 @@ public partial class MainWindow : Window
             rippleDeleteItem.Click += (_, _) => ViewModel.DeleteClipById(cid, ripple: true);
             items.Add(rippleDeleteItem);
 
-            if (ViewModel.HasAdjacentTransitionCut(cid))
+            (Guid Left, Guid Right)? pair = (cutLeftId is { } cl && cutRightId is { } cr)
+                ? (cl, cr)
+                : (ViewModel.FindAdjacentPairForClip(cid) is { } adj ? (adj.Left.Id, adj.Right.Id) : null);
+
+            if (pair is { } p)
             {
-                var trItem = new MenuItem { Header = "Transition ▸" };
-                var trPlaceholder = new MenuItem { Header = "CrossFade (available in M4)", IsEnabled = false };
-                trItem.ItemsSource = new[] { trPlaceholder };
-                items.Add(trItem);
+                bool isAudio = ViewModel.GetTrackKind(trackId) == NinjaVideo.Core.TrackKind.Audio;
+                var trMenu = new MenuItem { Header = "Transition ▸" };
+                var types = isAudio
+                    ? new[] { NinjaVideo.Core.TransitionType.CrossFade }
+                    : Enum.GetValues<NinjaVideo.Core.TransitionType>();
+                trMenu.ItemsSource = types.Select(tp =>
+                {
+                    var mi = new MenuItem { Header = tp.ToString() };
+                    mi.Click += (_, _) => ViewModel.TryAddOrSwitchTransitionOnCut(p.Item1, p.Item2, tp);
+                    return mi;
+                }).ToList();
+                items.Add(trMenu);
             }
 
             items.Add(new Separator());

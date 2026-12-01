@@ -358,6 +358,41 @@
                   </StackPanel>
                 </Border>
               </StackPanel>
+
+              <!-- Transition context -->
+              <StackPanel Spacing="12" IsVisible="{Binding HasSelectedTransition}">
+                <TextBlock Text="INSPECTOR — TRANSITION" FontSize="11" FontWeight="SemiBold" Foreground="#F5B041" />
+                <Border Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
+                  <StackPanel Spacing="8">
+                    <TextBlock Text="{Binding SelectedTransitionCutText}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                    <TextBlock Text="{Binding SelectedTransitionMaxFramesText}" FontSize="11" Foreground="#8C96A8" />
+                  </StackPanel>
+                </Border>
+
+                <Border Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
+                  <StackPanel Spacing="10">
+                    <StackPanel Spacing="4">
+                      <TextBlock Text="Transition type" FontSize="11" Foreground="#8C96A8" />
+                      <ComboBox ItemsSource="{Binding AvailableTransitionTypes}"
+                                SelectedItem="{Binding SelectedTransitionType}"
+                                HorizontalAlignment="Stretch" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="4">
+                      <TextBlock Text="Duration (frames)" FontSize="11" Foreground="#8C96A8" />
+                      <NumericUpDown Minimum="2" Maximum="600" Increment="1" FormatString="0" Value="{Binding SelectedTransitionDurationFrames}" FontSize="12" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <Button Content="Remove transition (Del)"
+                        Command="{Binding RemoveSelectedTransitionCommand}"
+                        Classes="toolbar"
+                        Background="#4C242B"
+                        BorderBrush="#8C3D4A"
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Center" />
+              </StackPanel>
             </Panel>
           </ScrollViewer>
         </Border>
@@ -375,8 +410,20 @@
               <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="6">
                 <Button Content="Split" Command="{Binding SplitAtPlayheadCommand}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Split at playhead (S or Ctrl+K)" />
                 <Button Content="Detach Audio" Command="{Binding DetachAudioForSelectedCommand}" IsEnabled="{Binding CanDetachSelectedClipAudio}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Extract source audio to audio track" />
-                <Button Content="Delete" Command="{Binding DeleteSelectedClipCommand}" IsEnabled="{Binding HasSelectedClip}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Delete selected clip (Del)" />
+                <Button Content="Delete" Command="{Binding DeleteSelectedClipCommand}" IsEnabled="{Binding HasSelectedTimelineItem}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Delete selection (Del)" />
                 <Button Content="Ripple Delete" Command="{Binding RippleDeleteSelectedClipCommand}" IsEnabled="{Binding HasSelectedClip}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Ripple delete selected clip (Shift+Del)" />
+                <Border Width="1" Background="#343A46" Margin="4,2" />
+                <Border Background="#3D2B12"
+                        BorderBrush="#D9822B"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        Padding="8,4"
+                        Cursor="Hand"
+                        ToolTip.Tip="Drag onto a cut between adjacent clips to add CrossFade (or double-click a cut)"
+                        PointerPressed="OnTransitionChipPointerPressed"
+                        PointerMoved="OnTransitionChipPointerMoved">
+                  <TextBlock Text="T Transition" FontSize="11" FontWeight="SemiBold" Foreground="#FFD599" VerticalAlignment="Center" />
+                </Border>
                 <Border Width="1" Background="#343A46" Margin="4,2" />
                 <ToggleButton Content="Ripple" IsChecked="{Binding IsRippleMode}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Toggle ripple mode (R)" />
                 <ToggleButton Content="Snap" IsChecked="{Binding IsSnapEnabled}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Toggle snapping (hold Alt to bypass)" />
@@ -467,6 +514,7 @@
                                       ScrollOffsetSeconds="{Binding ScrollOffsetSeconds}"
                                       VerticalScrollOffset="{Binding TimelineVerticalOffset}"
                                       SelectedClipId="{Binding SelectedClipId}"
+                                      SelectedTransitionId="{Binding SelectedTransitionId}"
                                       IsSnapEnabled="{Binding IsSnapEnabled}"
                                       IsRippleMode="{Binding IsRippleMode}"
                                       MediaCache="{Binding TimelineMediaCache}" />

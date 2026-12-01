@@ -12,7 +12,7 @@ namespace NinjaVideo.Compositing;
 public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
 {
     public const double DecoderWindowSeconds = 10.0;
-    public const double PrefetchLookaheadSeconds = 0.5;
+    public const double PrefetchLookaheadSeconds = 0.75;
 
     private readonly GlobalFramePool _framePool;
     private readonly MediaCachePaths _cachePaths;
@@ -48,6 +48,9 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
     }
 
     public ResolvedFrame ResolveVideoFrame(MediaAsset asset, TimeCode sourceTime, long snapshotVersion, bool allowStale)
+        => ResolveVideoFrame(asset, sourceTime, snapshotVersion, allowStale, asset.Id);
+
+    public ResolvedFrame ResolveVideoFrame(MediaAsset asset, TimeCode sourceTime, long snapshotVersion, bool allowStale, Guid streamKey)
     {
         if (asset.Kind == MediaKind.Image)
         {
@@ -59,7 +62,8 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
             return default;
 
         double srcSec = Math.Max(0.0, sourceTime.Seconds);
-        var slot = GetOrCreateDecoder(asset, srcSec);
+        Guid key = streamKey == Guid.Empty ? asset.Id : streamKey;
+        var slot = GetOrCreateDecoder(key, asset, srcSec);
         if (slot is null) return default;
 
         slot.LastRequestedSourceSec = srcSec;
@@ -73,7 +77,7 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
     }
 
     /// <summary>
-    /// Maintains decoders within ±10s of playhead (+ next clip after cut) and schedules prefetch when Playing.
+    /// Maintains decoders per active clip within ±10s of playhead (+ transition partners) and schedules forward prefetch when Playing.
     /// </summary>
     public void UpdateWindowAndPrefetch(TimelineSnapshot snapshot, TimeCode playhead, PlaybackState state)
     {
@@ -82,10 +86,64 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
         double w0 = Math.Max(0.0, t - DecoderWindowSeconds);
         double w1 = t + DecoderWindowSeconds;
 
-        var keepAssets = new HashSet<Guid>();
+        var keepStreams = new HashSet<Guid>();
         var assetById = new Dictionary<Guid, MediaAsset>(doc.Assets.Length);
         foreach (var a in doc.Assets)
             assetById[a.Id] = a;
+
+        Dictionary<Guid, double>? transitionEntryByRightClipId = null;
+        if (!doc.Transitions.IsDefaultOrEmpty)
+        {
+            var clipById = new Dictionary<Guid, Clip>(doc.Clips.Length);
+            foreach (var c in doc.Clips)
+                clipById[c.Id] = c;
+
+            foreach (var tr in doc.Transitions)
+            {
+                if (!clipById.TryGetValue(tr.LeftClipId, out var left) ||
+                    !clipById.TryGetValue(tr.RightClipId, out var right))
+                {
+                    continue;
+                }
+
+                double cutSec = left.TrackEnd.Seconds;
+                double half = tr.Duration.Seconds * 0.5;
+                double tw0 = cutSec - half;
+                double tw1 = cutSec + half;
+
+                if (tw1 >= w0 && tw0 <= w1)
+                {
+                    if (assetById.TryGetValue(left.AssetId, out var lAsset) && lAsset.Kind == MediaKind.Video)
+                    {
+                        keepStreams.Add(left.Id);
+                        if (state == PlaybackState.Playing && t >= tw0 - 2.0 && t < tw1)
+                            PrefetchClipAt(left.Id, lAsset, left, t, snapshot.Version);
+                    }
+
+                    if (assetById.TryGetValue(right.AssetId, out var rAsset) && rAsset.Kind == MediaKind.Video)
+                    {
+                        keepStreams.Add(right.Id);
+                        double entrySrc = Math.Clamp(right.SourceIn.Seconds - half, 0.0, rAsset.Duration.Seconds);
+                        transitionEntryByRightClipId ??= new Dictionary<Guid, double>();
+                        transitionEntryByRightClipId[right.Id] = entrySrc;
+
+                        if (state == PlaybackState.Playing && t >= tw0 - 2.0 && t < tw1)
+                        {
+                            double rawSrc = right.SourceIn.Seconds + (t - right.TrackStart.Seconds);
+                            double targetSrc = t < tw0
+                                ? entrySrc
+                                : Math.Clamp(rawSrc + PrefetchLookaheadSeconds, entrySrc, rAsset.Duration.Seconds);
+                            var slot = GetOrCreateDecoder(right.Id, rAsset, Math.Clamp(rawSrc, entrySrc, rAsset.Duration.Seconds));
+                            if (slot is not null)
+                            {
+                                slot.LastRequestedSourceSec = Math.Clamp(rawSrc, 0.0, rAsset.Duration.Seconds);
+                                slot.Decoder.Request(targetSrc, snapshot.Version, isPrefetch: true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Gather active/nearby video clips and next clip on each video track
         foreach (var track in doc.Tracks)
@@ -104,18 +162,11 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
 
                 if (c1 >= w0 && c0 <= w1)
                 {
-                    keepAssets.Add(asset.Id);
+                    keepStreams.Add(clip.Id);
 
                     if (state == PlaybackState.Playing && t >= c0 && t < c1)
                     {
-                        double srcAtPlayhead = clip.SourceIn.Seconds + (t - c0);
-                        double targetPrefetch = Math.Min(asset.Duration.Seconds, srcAtPlayhead + PrefetchLookaheadSeconds);
-                        var slot = GetOrCreateDecoder(asset, srcAtPlayhead);
-                        if (slot is not null)
-                        {
-                            slot.LastRequestedSourceSec = srcAtPlayhead;
-                            slot.Decoder.Request(targetPrefetch, snapshot.Version, isPrefetch: true);
-                        }
+                        PrefetchClipAt(clip.Id, asset, clip, t, snapshot.Version);
                     }
                 }
 
@@ -127,46 +178,64 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
 
             if (nextClipAfterPlayhead is not null && assetById.TryGetValue(nextClipAfterPlayhead.AssetId, out var nextAsset))
             {
-                keepAssets.Add(nextAsset.Id);
+                keepStreams.Add(nextClipAfterPlayhead.Id);
                 if (state == PlaybackState.Playing && nextClipAfterPlayhead.TrackStart.Seconds - t <= 4.0)
                 {
-                    var nextSlot = GetOrCreateDecoder(nextAsset, nextClipAfterPlayhead.SourceIn.Seconds);
-                    nextSlot?.Decoder.Request(nextClipAfterPlayhead.SourceIn.Seconds, snapshot.Version, isPrefetch: true);
+                    double warmSrc = transitionEntryByRightClipId is not null &&
+                                     transitionEntryByRightClipId.TryGetValue(nextClipAfterPlayhead.Id, out var entrySrc)
+                        ? entrySrc
+                        : nextClipAfterPlayhead.SourceIn.Seconds;
+                    var nextSlot = GetOrCreateDecoder(nextClipAfterPlayhead.Id, nextAsset, warmSrc);
+                    nextSlot?.Decoder.Request(warmSrc, snapshot.Version, isPrefetch: true);
                 }
             }
         }
 
         // Reap decoders outside the ±10s neighborhood
-        List<ClipDecoder>? toDispose = null;
+        List<(Guid Key, ClipDecoder Decoder)>? toDispose = null;
         lock (_lock)
         {
             foreach (var kv in _decoders)
             {
-                if (!keepAssets.Contains(kv.Key))
+                if (!keepStreams.Contains(kv.Key))
                 {
-                    toDispose ??= new List<ClipDecoder>();
-                    toDispose.Add(kv.Value.Decoder);
+                    toDispose ??= new List<(Guid, ClipDecoder)>();
+                    toDispose.Add((kv.Key, kv.Value.Decoder));
                 }
             }
             if (toDispose is not null)
             {
-                foreach (var d in toDispose)
-                    _decoders.Remove(d.AssetId);
+                foreach (var item in toDispose)
+                    _decoders.Remove(item.Key);
             }
         }
 
         if (toDispose is not null)
         {
-            foreach (var d in toDispose)
-                d.Dispose();
+            foreach (var item in toDispose)
+                item.Decoder.Dispose();
         }
     }
 
-    private DecoderSlot? GetOrCreateDecoder(MediaAsset asset, double initialSourceSec)
+    private void PrefetchClipAt(Guid streamKey, MediaAsset asset, Clip clip, double timelineSec, long snapshotVersion)
+    {
+        double rawSrc = clip.SourceIn.Seconds + (timelineSec - clip.TrackStart.Seconds);
+        double clampedSrc = Math.Clamp(rawSrc, 0.0, asset.Duration.Seconds);
+        double targetPrefetch = Math.Clamp(rawSrc + PrefetchLookaheadSeconds, 0.0, asset.Duration.Seconds);
+
+        var slot = GetOrCreateDecoder(streamKey, asset, clampedSrc);
+        if (slot is not null)
+        {
+            slot.LastRequestedSourceSec = clampedSrc;
+            slot.Decoder.Request(targetPrefetch, snapshotVersion, isPrefetch: true);
+        }
+    }
+
+    private DecoderSlot? GetOrCreateDecoder(Guid streamKey, MediaAsset asset, double initialSourceSec)
     {
         lock (_lock)
         {
-            if (_decoders.TryGetValue(asset.Id, out var existing))
+            if (_decoders.TryGetValue(streamKey, out var existing))
             {
                 existing.LastAccessedWallSec = Environment.TickCount64 / 1000.0;
                 return existing;
@@ -202,12 +271,12 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
 
         lock (_lock)
         {
-            if (_decoders.TryGetValue(asset.Id, out var race))
+            if (_decoders.TryGetValue(streamKey, out var race))
             {
                 decoder.Dispose();
                 return race;
             }
-            _decoders[asset.Id] = created;
+            _decoders[streamKey] = created;
             return created;
         }
     }

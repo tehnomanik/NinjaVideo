@@ -104,6 +104,8 @@ public sealed unsafe class ClipDecoder : IDisposable
         lock (_cacheLock)
         {
             CachedEntry? exact = null;
+            CachedEntry? nearExact = null;
+            double bestNearDist = double.MaxValue;
             CachedEntry? staleBest = null;
 
             for (int i = 0; i < _frames.Count; i++)
@@ -118,12 +120,26 @@ public sealed unsafe class ClipDecoder : IDisposable
                     break;
                 }
 
-                if (allowStale && pts <= sourceTimeSeconds + 0.0005)
+                // Tolerate +/- 2 ms Matroska millisecond PTS rounding without flagging stale
+                if (sourceTimeSeconds >= pts - 0.002 && sourceTimeSeconds < end + 0.002)
+                {
+                    double mid = pts + entry.Buffer.DurationSeconds * 0.5;
+                    double dist = Math.Abs(sourceTimeSeconds - mid);
+                    if (dist < bestNearDist)
+                    {
+                        bestNearDist = dist;
+                        nearExact = entry;
+                    }
+                }
+
+                if (allowStale && pts <= sourceTimeSeconds + 0.002)
                 {
                     if (staleBest is null || pts > staleBest.Buffer.PtsSeconds)
                         staleBest = entry;
                 }
             }
+
+            exact ??= nearExact;
 
             // If no earlier frame is cached, fall back to the nearest cached frame within 2s (or any frame near 0)
             if (exact is null && allowStale && staleBest is null && _frames.Count > 0)
@@ -276,17 +292,41 @@ public sealed unsafe class ClipDecoder : IDisposable
             Interlocked.Increment(ref _seekCount);
         }
 
+        double decodeStopSec = (!req.IsPrefetch && canWalkForward)
+            ? req.SourceTimeSeconds + 0.20
+            : req.SourceTimeSeconds;
+        double convertAfterSec = (!canWalkForward && !req.IsPrefetch)
+            ? req.SourceTimeSeconds - 0.05
+            : double.NegativeInfinity;
+
         int decodedCount = 0;
         while (_running && decodedCount < MaxDecodeForwardFrames)
         {
-            // Abort prefetch promptly if a user scrub/play request arrived
+            // Abort prefetch only if user request cannot be fulfilled by the current forward pass
             if (req.IsPrefetch)
             {
+                bool shouldAbort = false;
                 lock (_reqLock)
                 {
-                    if (_userRequest is not null)
-                        break;
+                    if (_userRequest is { } pendingUser)
+                    {
+                        double curPts = _lastDecodedPts;
+                        bool coveredAhead = !double.IsNaN(curPts)
+                            && pendingUser.SourceTimeSeconds >= curPts - 0.002
+                            && pendingUser.SourceTimeSeconds <= decodeStopSec + 0.25;
+                        if (coveredAhead)
+                        {
+                            if (pendingUser.SourceTimeSeconds > decodeStopSec)
+                                decodeStopSec = pendingUser.SourceTimeSeconds;
+                            _userRequest = null;
+                        }
+                        else
+                        {
+                            shouldAbort = true;
+                        }
+                    }
                 }
+                if (shouldAbort) break;
             }
 
             _pkt!.Unref();
@@ -295,7 +335,7 @@ public sealed unsafe class ClipDecoder : IDisposable
             {
                 // Flush decoder
                 try { _codec!.SendPacket(null!); } catch { }
-                DrainDecoderFrames(req, ref decodedCount, out _);
+                DrainDecoderFrames(req, decodeStopSec, convertAfterSec, forceConvert: true, ref decodedCount, out _);
                 break;
             }
             if (readRes != CodecResult.Success)
@@ -312,12 +352,12 @@ public sealed unsafe class ClipDecoder : IDisposable
             {
                 continue;
             }
-            if (DrainDecoderFrames(req, ref decodedCount, out bool reached) && reached)
+            if (DrainDecoderFrames(req, decodeStopSec, convertAfterSec, forceConvert: false, ref decodedCount, out bool reached) && reached)
                 break;
         }
     }
 
-    private bool DrainDecoderFrames(DecodeRequest req, ref int decodedCount, out bool reachedTarget)
+    private bool DrainDecoderFrames(DecodeRequest req, double decodeStopSec, double convertAfterSec, bool forceConvert, ref int decodedCount, out bool reachedTarget)
     {
         reachedTarget = false;
         while (_running && decodedCount < MaxDecodeForwardFrames)
@@ -344,13 +384,17 @@ public sealed unsafe class ClipDecoder : IDisposable
             _lastDecodedPts = ptsSec;
             decodedCount++;
 
-            var buffer = ConvertToBgraBuffer(_decodedFrame, ptsSec, durSec, req.SnapshotVersion);
-            if (buffer is not null)
+            // Skip expensive swscale + GlobalFramePool rent for far pre-target frames after backward keyframe seeks
+            if (forceConvert || ptsSec + durSec >= convertAfterSec)
             {
-                InsertIntoCache(buffer);
+                var buffer = ConvertToBgraBuffer(_decodedFrame, ptsSec, durSec, req.SnapshotVersion);
+                if (buffer is not null)
+                {
+                    InsertIntoCache(buffer);
+                }
             }
 
-            if (ptsSec + durSec >= req.SourceTimeSeconds)
+            if (ptsSec + durSec >= decodeStopSec)
             {
                 reachedTarget = true;
                 return true;
