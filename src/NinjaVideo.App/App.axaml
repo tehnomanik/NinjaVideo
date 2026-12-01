@@ -1,0 +1,39 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="NinjaVideo.App.App"
+             RequestedThemeVariant="Dark">
+  <Application.Styles>
+    <FluentTheme />
+    <Style Selector="Window">
+      <Setter Property="Background" Value="#16181D" />
+      <Setter Property="Foreground" Value="#E6E9EF" />
+    </Style>
+    <Style Selector="Border.panel">
+      <Setter Property="Background" Value="#1E2128" />
+      <Setter Property="BorderBrush" Value="#2C313C" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="Button.toolbar">
+      <Setter Property="Background" Value="#252932" />
+      <Setter Property="Foreground" Value="#E6E9EF" />
+      <Setter Property="BorderBrush" Value="#343A46" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="10,5" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+    <Style Selector="ToggleButton.toolbar">
+      <Setter Property="Background" Value="#252932" />
+      <Setter Property="Foreground" Value="#E6E9EF" />
+      <Setter Property="BorderBrush" Value="#343A46" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="10,5" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+    <Style Selector="ToggleButton.toolbar:checked">
+      <Setter Property="Background" Value="#2A4D7A" />
+      <Setter Property="BorderBrush" Value="#4C8BF5" />
+    </Style>
+  </Application.Styles>
+</Application>

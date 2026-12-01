@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>NinjaVideo.Compositing</AssemblyName>
+    <RootNamespace>NinjaVideo.Compositing</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="2.88.9" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\NinjaVideo.Core\NinjaVideo.Core.csproj" />
+    <ProjectReference Include="..\NinjaVideo.Media\NinjaVideo.Media.csproj" />
+    <ProjectReference Include="..\NinjaVideo.Audio\NinjaVideo.Audio.csproj" />
+  </ItemGroup>
+</Project>

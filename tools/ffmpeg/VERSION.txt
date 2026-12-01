@@ -1,0 +1,7 @@
+# Bundled FFmpeg placeholder (populated in M1)
+# Expected per-platform static binaries:
+#   win64/ffmpeg.exe, win64/ffprobe.exe
+#   linux64/ffmpeg, linux64/ffprobe
+#   osx64/ffmpeg, osx64/ffprobe
+#   osxarm64/ffmpeg, osxarm64/ffprobe
+ffmpeg-version: pending-M1 (>= 6.0)

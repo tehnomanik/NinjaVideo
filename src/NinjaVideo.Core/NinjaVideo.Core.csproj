@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>NinjaVideo.Core</AssemblyName>
+    <RootNamespace>NinjaVideo.Core</RootNamespace>
+  </PropertyGroup>
+</Project>

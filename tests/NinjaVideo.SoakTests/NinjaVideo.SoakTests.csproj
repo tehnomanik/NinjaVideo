@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\NinjaVideo.Core\NinjaVideo.Core.csproj" />
+    <ProjectReference Include="..\..\src\NinjaVideo.Audio\NinjaVideo.Audio.csproj" />
+    <ProjectReference Include="..\..\src\NinjaVideo.Compositing\NinjaVideo.Compositing.csproj" />
+  </ItemGroup>
+</Project>

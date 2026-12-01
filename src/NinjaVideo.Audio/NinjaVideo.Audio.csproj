@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>NinjaVideo.Audio</AssemblyName>
+    <RootNamespace>NinjaVideo.Audio</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\NinjaVideo.Core\NinjaVideo.Core.csproj" />
+  </ItemGroup>
+</Project>
