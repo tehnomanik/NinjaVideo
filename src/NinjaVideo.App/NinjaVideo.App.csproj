@@ -8,7 +8,13 @@
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <ServerGarbageCollection>true</ServerGarbageCollection>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <BundleFfmpegCli Condition="'$(BundleFfmpegCli)' == ''">true</BundleFfmpegCli>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\app.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="NinjaVideo.SoakTests" />
@@ -31,8 +37,12 @@
     <ProjectReference Include="..\NinjaVideo.Compositing\NinjaVideo.Compositing.csproj" />
   </ItemGroup>
 
-  <ItemGroup Condition="Exists('..\..\tools\ffmpeg\win64\ffmpeg.exe')">
+  <ItemGroup Condition="'$(BundleFfmpegCli)' == 'true' and ($(RuntimeIdentifier.StartsWith('win')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows')))) and Exists('..\..\tools\ffmpeg\win64\ffmpeg.exe')">
     <Content Include="..\..\tools\ffmpeg\win64\ffmpeg.exe" Link="tools\ffmpeg\win64\ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\tools\ffmpeg\win64\ffprobe.exe" Link="tools\ffmpeg\win64\ffprobe.exe" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BundleFfmpegCli)' == 'true' and ($(RuntimeIdentifier.StartsWith('linux')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Linux')))) and Exists('..\..\tools\ffmpeg\linux64\ffmpeg')">
+    <Content Include="..\..\tools\ffmpeg\linux64\ffmpeg" Link="tools\ffmpeg\linux64\ffmpeg" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\tools\ffmpeg\linux64\ffprobe" Link="tools\ffmpeg\linux64\ffprobe" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

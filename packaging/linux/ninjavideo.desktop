@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NinjaVideo
+Comment=Fast desktop timeline video editor
+Exec=/usr/bin/ninjavideo %f
+Icon=ninjavideo
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupWMClass=NinjaVideo.App
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;

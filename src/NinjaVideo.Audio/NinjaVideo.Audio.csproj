@@ -8,7 +8,10 @@
     <ProjectReference Include="..\NinjaVideo.Core\NinjaVideo.Core.csproj" />
     <ProjectReference Include="..\NinjaVideo.Media\NinjaVideo.Media.csproj" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('..\..\tools\miniaudio\win64\ninjavideo_audio.dll')">
+  <ItemGroup Condition="($(RuntimeIdentifier.StartsWith('win')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows')))) and Exists('..\..\tools\miniaudio\win64\ninjavideo_audio.dll')">
     <Content Include="..\..\tools\miniaudio\win64\ninjavideo_audio.dll" Link="tools\miniaudio\win64\ninjavideo_audio.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="($(RuntimeIdentifier.StartsWith('linux')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Linux')))) and Exists('..\..\tools\miniaudio\linux64\libninjavideo_audio.so')">
+    <Content Include="..\..\tools\miniaudio\linux64\libninjavideo_audio.so" Link="tools\miniaudio\linux64\libninjavideo_audio.so" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

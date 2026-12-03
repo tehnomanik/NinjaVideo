@@ -5,6 +5,7 @@
         x:Class="NinjaVideo.App.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="{Binding WindowTitle}"
+        Icon="avares://NinjaVideo.App/Assets/app.ico"
         Width="1360" Height="860"
         MinWidth="1280" MinHeight="800"
         WindowStartupLocation="CenterScreen">
