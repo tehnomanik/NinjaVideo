@@ -1,0 +1,99 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Fetch FFmpeg (win64)
+        shell: pwsh
+        run: .\tools\ffmpeg\fetch-ffmpeg.ps1
+
+      - name: Restore & Build
+        run: dotnet build NinjaVideo.sln -c Release
+
+      - name: Run Unit & Golden Tests
+        run: |
+          dotnet test tests/NinjaVideo.Core.Tests/NinjaVideo.Core.Tests.csproj -c Release --no-build
+          dotnet test tests/NinjaVideo.Audio.Tests/NinjaVideo.Audio.Tests.csproj -c Release --no-build
+          dotnet test tests/NinjaVideo.Media.Tests/NinjaVideo.Media.Tests.csproj -c Release --no-build
+          dotnet test tests/NinjaVideo.GoldenTests/NinjaVideo.GoldenTests.csproj -c Release --no-build
+
+      - name: Package Windows Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          .\scripts\package-win64.ps1 -Mode SelfContained
+          .\scripts\package-win64.ps1 -Mode FrameworkDependent -ExcludeFfmpegCli
+
+      - name: Upload Windows Artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Build & Smoke Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc xvfb libx11-6 libice6 libsm6 libfontconfig1 libfreetype6 libgl1 libasound2
+          curl -sSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz | sudo tar -xz -C /usr/local/bin nfpm
+
+      - name: Build Native Audio Library
+        run: ./tools/miniaudio/build-posix.sh
+
+      - name: Run Core Tests
+        run: dotnet test tests/NinjaVideo.Core.Tests/NinjaVideo.Core.Tests.csproj -c Release
+
+      - name: Package Linux Releases (tar.gz, deb, rpm)
+        run: ./scripts/package-linux.sh
+
+      - name: Upload Linux Artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  release:
+    needs: [ windows, linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/dist-windows/*
+            artifacts/dist-linux/*
