@@ -13,14 +13,17 @@ namespace NinjaVideo.Media;
 /// </summary>
 public sealed unsafe class ClipDecoder : IDisposable
 {
-    public const int MaxPerDecoderFrames = 48;
-    public const int MaxDecodeForwardFrames = 120;
+    public const int MaxPerDecoderFrames = 64;
+    public const int MaxDecodeForwardFrames = 360;
 
     private readonly Guid _decoderId = Guid.NewGuid();
     private readonly GlobalFramePool _pool;
-    private readonly Func<string?> _proxyPathResolver;
+    private readonly Func<(string? Path, bool IsDirectOriginal)> _sourceResolver;
     private readonly Func<int> _generationProvider;
     private readonly string _colorMatrix;
+    private readonly int _directRotationDegrees;
+    private readonly int _maxPreviewWidth;
+    private readonly int _maxPreviewHeight;
 
     private readonly object _cacheLock = new();
     private readonly List<CachedEntry> _frames = new(MaxPerDecoderFrames);
@@ -44,9 +47,12 @@ public sealed unsafe class ClipDecoder : IDisposable
     private double _frameDurationSec = 1.0 / 30.0;
     private int _openedGeneration = -1;
     private string? _openedPath;
+    private bool _openedIsDirectOriginal;
     private double _lastDecodedPts = double.NaN;
     private int _swsWidth;
     private int _swsHeight;
+    private int _swsDstWidth;
+    private int _swsDstHeight;
     private AVPixelFormat _swsSrcFmt;
     private bool _colorspaceConfigured;
 
@@ -59,12 +65,33 @@ public sealed unsafe class ClipDecoder : IDisposable
         Func<string?> proxyPathResolver,
         Func<int> generationProvider,
         string colorMatrix = "bt709")
+        : this(
+            assetId,
+            pool,
+            () => (proxyPathResolver(), false),
+            generationProvider,
+            colorMatrix)
+    {
+    }
+
+    public ClipDecoder(
+        Guid assetId,
+        GlobalFramePool pool,
+        Func<(string? Path, bool IsDirectOriginal)> sourceResolver,
+        Func<int> generationProvider,
+        string colorMatrix = "bt709",
+        int directRotationDegrees = 0,
+        int maxPreviewWidth = 960,
+        int maxPreviewHeight = 540)
     {
         AssetId = assetId;
         _pool = pool;
-        _proxyPathResolver = proxyPathResolver;
+        _sourceResolver = sourceResolver;
         _generationProvider = generationProvider;
         _colorMatrix = colorMatrix;
+        _directRotationDegrees = directRotationDegrees;
+        _maxPreviewWidth = Math.Max(64, maxPreviewWidth);
+        _maxPreviewHeight = Math.Max(64, maxPreviewHeight);
 
         _worker = new Thread(WorkerLoop)
         {
@@ -247,17 +274,18 @@ public sealed unsafe class ClipDecoder : IDisposable
 
     private void ProcessRequest(DecodeRequest req)
     {
-        // Check if proxy changed (head -> full proxy handoff)
+        // Check if proxy changed (direct -> proxy or head -> full proxy handoff)
         int currentGen = _generationProvider();
-        string? targetPath = _proxyPathResolver();
+        var (targetPath, isDirectOriginal) = _sourceResolver();
         if (string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath))
             return;
 
         if (!string.Equals(_openedPath, targetPath, StringComparison.OrdinalIgnoreCase) ||
+            _openedIsDirectOriginal != isDirectOriginal ||
             _openedGeneration != currentGen ||
             _fmt is null)
         {
-            if (!OpenProxyFile(targetPath, currentGen))
+            if (!OpenProxyFile(targetPath, isDirectOriginal, currentGen))
                 return;
         }
 
@@ -292,42 +320,40 @@ public sealed unsafe class ClipDecoder : IDisposable
             Interlocked.Increment(ref _seekCount);
         }
 
-        double decodeStopSec = (!req.IsPrefetch && canWalkForward)
-            ? req.SourceTimeSeconds + 0.20
-            : req.SourceTimeSeconds;
-        double convertAfterSec = (!canWalkForward && !req.IsPrefetch)
-            ? req.SourceTimeSeconds - 0.05
-            : double.NegativeInfinity;
+        double decodeStopSec = req.IsPrefetch
+            ? req.SourceTimeSeconds
+            : (canWalkForward ? req.SourceTimeSeconds + 0.20 : req.SourceTimeSeconds + 0.15);
+        double convertAfterSec = req.IsPrefetch
+            ? (canWalkForward ? double.NegativeInfinity : req.SourceTimeSeconds - 0.85)
+            : (canWalkForward ? double.NegativeInfinity : req.SourceTimeSeconds - 0.05);
 
         int decodedCount = 0;
         while (_running && decodedCount < MaxDecodeForwardFrames)
         {
-            // Abort prefetch only if user request cannot be fulfilled by the current forward pass
-            if (req.IsPrefetch)
+            // Abort obsolete decode (prefetch OR superseded user scrub) immediately when a newer user request arrives
+            bool shouldAbort = false;
+            lock (_reqLock)
             {
-                bool shouldAbort = false;
-                lock (_reqLock)
+                if (_userRequest is { } pendingUser)
                 {
-                    if (_userRequest is { } pendingUser)
+                    double curPts = _lastDecodedPts;
+                    bool coveredAhead = !double.IsNaN(curPts)
+                        && pendingUser.SourceTimeSeconds >= curPts - 0.002
+                        && pendingUser.SourceTimeSeconds <= decodeStopSec + 0.25;
+                    if (coveredAhead)
                     {
-                        double curPts = _lastDecodedPts;
-                        bool coveredAhead = !double.IsNaN(curPts)
-                            && pendingUser.SourceTimeSeconds >= curPts - 0.002
-                            && pendingUser.SourceTimeSeconds <= decodeStopSec + 0.25;
-                        if (coveredAhead)
-                        {
-                            if (pendingUser.SourceTimeSeconds > decodeStopSec)
-                                decodeStopSec = pendingUser.SourceTimeSeconds;
-                            _userRequest = null;
-                        }
-                        else
-                        {
-                            shouldAbort = true;
-                        }
+                        if (pendingUser.SourceTimeSeconds > decodeStopSec)
+                            decodeStopSec = pendingUser.SourceTimeSeconds;
+                        convertAfterSec = Math.Min(convertAfterSec, pendingUser.SourceTimeSeconds - 0.05);
+                        _userRequest = null;
+                    }
+                    else if (req.IsPrefetch || Math.Abs(pendingUser.SourceTimeSeconds - req.SourceTimeSeconds) > 0.15)
+                    {
+                        shouldAbort = true;
                     }
                 }
-                if (shouldAbort) break;
             }
+            if (shouldAbort) break;
 
             _pkt!.Unref();
             var readRes = _fmt!.ReadFrame(_pkt);
@@ -409,20 +435,27 @@ public sealed unsafe class ClipDecoder : IDisposable
         int h = src.Height;
         if (w <= 0 || h <= 0) return null;
 
+        var (dstW, dstH) = _openedIsDirectOriginal
+            ? VideoFrameRotation.ComputePreviewScaleSize(w, h, _maxPreviewWidth, _maxPreviewHeight)
+            : (w, h);
+
         var srcFmt = (AVPixelFormat)src.Format;
-        if (_sws is null || _swsWidth != w || _swsHeight != h || _swsSrcFmt != srcFmt)
+        if (_sws is null || _swsWidth != w || _swsHeight != h || _swsDstWidth != dstW || _swsDstHeight != dstH || _swsSrcFmt != srcFmt)
         {
             _sws?.Dispose();
             _sws = new VideoFrameConverter();
             _swsWidth = w;
             _swsHeight = h;
+            _swsDstWidth = dstW;
+            _swsDstHeight = dstH;
             _swsSrcFmt = srcFmt;
             _colorspaceConfigured = false;
         }
 
-        var buffer = _pool.Rent(w, h, ptsSec, durSec, snapshotVersion);
-        _bgraFrame!.Width = w;
-        _bgraFrame.Height = h;
+        int srcRange = VideoFrameRotation.IsFullRangePixelFormat(srcFmt) || src.ColorRange == AVColorRange.Jpeg ? 1 : 0;
+        var buffer = _pool.Rent(dstW, dstH, ptsSec, durSec, snapshotVersion);
+        _bgraFrame!.Width = dstW;
+        _bgraFrame.Height = dstH;
         _bgraFrame.Format = (int)AVPixelFormat.Bgra;
         _bgraFrame.Data[0] = buffer.DataPtr;
         _bgraFrame.Linesize[0] = buffer.Stride;
@@ -430,17 +463,24 @@ public sealed unsafe class ClipDecoder : IDisposable
         _sws.ConvertFrame(src, _bgraFrame, SWS.Bilinear);
         if (!_colorspaceConfigured)
         {
-            _colorspaceConfigured = ConfigureColorspaceIfReady(_sws);
+            _colorspaceConfigured = ConfigureColorspaceIfReady(_sws, srcRange);
             if (_colorspaceConfigured)
             {
                 _sws.ConvertFrame(src, _bgraFrame, SWS.Bilinear);
             }
         }
 
+        if (_openedIsDirectOriginal && _directRotationDegrees is 90 or 180 or 270)
+        {
+            var rotated = VideoFrameRotation.RotateBgraBuffer(_pool, buffer, _directRotationDegrees);
+            buffer.Release();
+            buffer = rotated;
+        }
+
         return buffer;
     }
 
-    private bool ConfigureColorspaceIfReady(VideoFrameConverter sws)
+    private bool ConfigureColorspaceIfReady(VideoFrameConverter sws, int srcRange)
     {
         const int SwsCsItu709 = 1;
         const int SwsCsItu601 = 5;
@@ -454,11 +494,11 @@ public sealed unsafe class ClipDecoder : IDisposable
 
             int* invTable = null;
             int* table = null;
-            int srcRange = 0, dstRange = 0, brightness = 0, contrast = 0, saturation = 0;
-            if (ffmpeg.sws_getColorspaceDetails(sws, &invTable, &srcRange, &table, &dstRange, &brightness, &contrast, &saturation) >= 0)
+            int oldSrcRange = 0, dstRange = 0, brightness = 0, contrast = 0, saturation = 0;
+            if (ffmpeg.sws_getColorspaceDetails(sws, &invTable, &oldSrcRange, &table, &dstRange, &brightness, &contrast, &saturation) >= 0)
             {
                 int* coeffs = ffmpeg.sws_getCoefficients(cs);
-                ffmpeg.sws_setColorspaceDetails(sws, coeffs, 0, coeffs, 1, brightness, contrast, saturation);
+                ffmpeg.sws_setColorspaceDetails(sws, coeffs, srcRange, coeffs, 1, brightness, contrast, saturation);
                 return true;
             }
         }
@@ -547,8 +587,24 @@ public sealed unsafe class ClipDecoder : IDisposable
         }
     }
 
-    private bool OpenProxyFile(string path, int generation)
+    private void ClearFramesCache()
     {
+        CachedEntry[] toRelease;
+        lock (_cacheLock)
+        {
+            toRelease = _frames.ToArray();
+            _frames.Clear();
+        }
+        foreach (var entry in toRelease)
+        {
+            _pool.RemoveFromLru(entry.LruNode);
+            entry.Buffer.Release();
+        }
+    }
+
+    private bool OpenProxyFile(string path, bool isDirectOriginal, int generation)
+    {
+        ClearFramesCache();
         CloseFfmpeg();
         try
         {
@@ -573,12 +629,15 @@ public sealed unsafe class ClipDecoder : IDisposable
             _bgraFrame = new Frame();
 
             _openedPath = path;
+            _openedIsDirectOriginal = isDirectOriginal;
             _openedGeneration = generation;
             _lastDecodedPts = double.NaN;
             return true;
         }
         catch
         {
+            _openedPath = null;
+            _openedIsDirectOriginal = false;
             CloseFfmpeg();
             return false;
         }

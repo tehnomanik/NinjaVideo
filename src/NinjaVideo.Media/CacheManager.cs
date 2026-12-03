@@ -17,6 +17,20 @@ public sealed record RelinkValidationResult(
     bool ExactFingerprintMatch,
     string? ErrorReason);
 
+public sealed record CachedAssetEntry(
+    string CacheId,
+    string DisplayName,
+    string? OriginalPath,
+    long TotalBytes,
+    bool HasProxy,
+    bool HasHeadProxy,
+    bool HasAudioCache,
+    bool HasWaveform,
+    int ThumbCount,
+    bool IsInCurrentProject,
+    Guid? ProjectAssetId,
+    DateTime LastAccessUtc);
+
 /// <summary>
 /// Manages global fingerprint-keyed media caches, manifest-based GC with Windows lock tolerance,
 /// temp directory cleanup, and asset relinking verification.
@@ -53,7 +67,7 @@ public sealed class CacheManager
         }
     }
 
-    public void TouchCacheAccess(string cacheId)
+    public void TouchCacheAccess(string cacheId, string? originalPath = null)
     {
         try
         {
@@ -61,9 +75,121 @@ public sealed class CacheManager
             if (!Directory.Exists(dir)) return;
             string marker = Path.Combine(dir, ".last_access");
             File.WriteAllText(marker, DateTime.UtcNow.Ticks.ToString());
+            if (!string.IsNullOrWhiteSpace(originalPath))
+            {
+                string srcFile = Path.Combine(dir, ".source_path");
+                File.WriteAllText(srcFile, originalPath);
+            }
         }
         catch
         {
+        }
+    }
+
+    public long GetAssetCacheBytes(string cacheId)
+    {
+        if (string.IsNullOrWhiteSpace(cacheId)) return 0;
+        string dir = _cachePaths.GetAssetCacheDir(cacheId);
+        return Directory.Exists(dir) ? TryMeasureFolder(dir) : 0;
+    }
+
+    public IReadOnlyList<CachedAssetEntry> EnumerateCachedAssets(TimelineDocument currentDoc)
+    {
+        string cacheRoot = _cachePaths.AppPaths.CacheDir;
+        if (!Directory.Exists(cacheRoot))
+            return Array.Empty<CachedAssetEntry>();
+
+        var docAssetsByCacheId = new Dictionary<string, MediaAsset>(StringComparer.OrdinalIgnoreCase);
+        foreach (var a in currentDoc.Assets)
+        {
+            if (!string.IsNullOrWhiteSpace(a.Fingerprint))
+                docAssetsByCacheId[AssetFingerprint.GetCacheId(a.Fingerprint)] = a;
+        }
+
+        var entries = new List<CachedAssetEntry>();
+        foreach (string dirPath in Directory.GetDirectories(cacheRoot))
+        {
+            string cacheId = Path.GetFileName(dirPath);
+            if (string.Equals(cacheId, "tmp", StringComparison.OrdinalIgnoreCase)) continue;
+
+            docAssetsByCacheId.TryGetValue(cacheId, out var projectAsset);
+            string? recordedPath = TryReadSourcePath(dirPath);
+            string? origPath = projectAsset?.OriginalPath ?? recordedPath;
+            string displayName = !string.IsNullOrWhiteSpace(origPath)
+                ? Path.GetFileName(origPath)
+                : $"Cached ({(cacheId.Length > 12 ? cacheId[..12] : cacheId)}…)";
+
+            bool hasProxy = File.Exists(_cachePaths.GetProxyPath(cacheId));
+            bool hasHeadProxy = File.Exists(_cachePaths.GetHeadProxyPath(cacheId));
+            bool hasAudio = File.Exists(_cachePaths.GetAudioCachePath(cacheId));
+            bool hasWave = File.Exists(_cachePaths.GetWaveformPath(cacheId));
+            string thumbsDir = _cachePaths.GetThumbsDir(cacheId);
+            int thumbCount = 0;
+            if (Directory.Exists(thumbsDir))
+            {
+                try { thumbCount = Directory.GetFiles(thumbsDir, "*.jpg").Length; } catch { }
+            }
+
+            long totalBytes = TryMeasureFolder(dirPath);
+            if (totalBytes <= 0 && !hasProxy && !hasHeadProxy && !hasAudio && !hasWave && thumbCount == 0)
+                continue;
+
+            entries.Add(new CachedAssetEntry(
+                CacheId: cacheId,
+                DisplayName: displayName,
+                OriginalPath: origPath,
+                TotalBytes: totalBytes,
+                HasProxy: hasProxy,
+                HasHeadProxy: hasHeadProxy,
+                HasAudioCache: hasAudio,
+                HasWaveform: hasWave,
+                ThumbCount: thumbCount,
+                IsInCurrentProject: projectAsset is not null,
+                ProjectAssetId: projectAsset?.Id,
+                LastAccessUtc: GetCacheLastAccessUtc(dirPath)));
+        }
+
+        entries.Sort((a, b) =>
+        {
+            int projCmp = b.IsInCurrentProject.CompareTo(a.IsInCurrentProject);
+            if (projCmp != 0) return projCmp;
+            int bytesCmp = b.TotalBytes.CompareTo(a.TotalBytes);
+            if (bytesCmp != 0) return bytesCmp;
+            return StringComparer.OrdinalIgnoreCase.Compare(a.DisplayName, b.DisplayName);
+        });
+
+        return entries;
+    }
+
+    public bool DeleteAssetCache(string cacheId, out long reclaimedBytes)
+    {
+        reclaimedBytes = 0;
+        if (string.IsNullOrWhiteSpace(cacheId)) return false;
+
+        string dirPath = _cachePaths.GetAssetCacheDir(cacheId);
+        if (!Directory.Exists(dirPath)) return true;
+
+        reclaimedBytes = TryMeasureFolder(dirPath);
+        if (TryDeleteDirectoryLockTolerant(dirPath))
+            return true;
+
+        long remaining = TryMeasureFolder(dirPath);
+        reclaimedBytes = Math.Max(0, reclaimedBytes - remaining);
+        return !Directory.Exists(dirPath);
+    }
+
+    private static string? TryReadSourcePath(string dirPath)
+    {
+        try
+        {
+            string srcFile = Path.Combine(dirPath, ".source_path");
+            if (!File.Exists(srcFile)) return null;
+            string text = File.ReadAllText(srcFile).Trim();
+            return string.IsNullOrWhiteSpace(text) ? null : text;
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -29,6 +29,8 @@ public sealed class AudioReaderCache : IDisposable
     private readonly object _lock = new();
     private readonly Dictionary<string, LinkedListNode<CacheEntry>> _map = new(StringComparer.Ordinal);
     private readonly LinkedList<CacheEntry> _lru = new();
+    private readonly Dictionary<string, (AudioWaveReader Reader, double StartOffsetSeconds)> _overrides = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, (AudioWaveReader Reader, double StartOffsetSeconds)> _clipOverrides = new();
 
     private sealed record CacheEntry(string Fingerprint, string CacheId, AudioWaveReader? Reader);
 
@@ -36,6 +38,65 @@ public sealed class AudioReaderCache : IDisposable
     {
         _cachePaths = cachePaths ?? new MediaCachePaths();
         _maxOpenReaders = Math.Max(4, maxOpenReaders);
+    }
+
+    public void RegisterOverride(string fingerprint, AudioWaveReader reader, double startOffsetSeconds = 0.0)
+    {
+        if (string.IsNullOrWhiteSpace(fingerprint)) return;
+        lock (_lock)
+        {
+            _overrides[fingerprint] = (reader, Math.Max(0.0, startOffsetSeconds));
+        }
+    }
+
+    public void RegisterClipOverride(Guid clipId, AudioWaveReader reader, double startOffsetSeconds = 0.0)
+    {
+        if (clipId == Guid.Empty) return;
+        lock (_lock)
+        {
+            _clipOverrides[clipId] = (reader, Math.Max(0.0, startOffsetSeconds));
+        }
+    }
+
+    public AudioWaveReader? GetOrOpenWithOffset(MediaAsset asset, out double startOffsetSeconds)
+    {
+        startOffsetSeconds = 0.0;
+        if (!asset.HasAudio || asset.Kind == MediaKind.Image || string.IsNullOrWhiteSpace(asset.Fingerprint))
+            return null;
+
+        lock (_lock)
+        {
+            if (_overrides.TryGetValue(asset.Fingerprint, out var ov))
+            {
+                startOffsetSeconds = ov.StartOffsetSeconds;
+                return ov.Reader;
+            }
+        }
+        return GetOrOpen(asset);
+    }
+
+    public AudioWaveReader? GetOrOpenForClip(Clip clip, MediaAsset asset, out double startOffsetSeconds, out bool isPreRetimed)
+    {
+        startOffsetSeconds = 0.0;
+        isPreRetimed = false;
+        if (!asset.HasAudio || asset.Kind == MediaKind.Image || string.IsNullOrWhiteSpace(asset.Fingerprint))
+            return null;
+
+        lock (_lock)
+        {
+            if (_clipOverrides.TryGetValue(clip.Id, out var clipOv))
+            {
+                startOffsetSeconds = clipOv.StartOffsetSeconds;
+                isPreRetimed = true;
+                return clipOv.Reader;
+            }
+            if (_overrides.TryGetValue(asset.Fingerprint, out var ov))
+            {
+                startOffsetSeconds = ov.StartOffsetSeconds;
+                return ov.Reader;
+            }
+        }
+        return GetOrOpen(asset);
     }
 
     public AudioWaveReader? GetOrOpen(MediaAsset asset)
@@ -94,6 +155,23 @@ public sealed class AudioReaderCache : IDisposable
         }
     }
 
+    public void InvalidateAsset(string fingerprint)
+    {
+        if (string.IsNullOrWhiteSpace(fingerprint)) return;
+
+        AudioWaveReader? toDispose = null;
+        lock (_lock)
+        {
+            if (_map.TryGetValue(fingerprint, out var node))
+            {
+                _lru.Remove(node);
+                _map.Remove(fingerprint);
+                toDispose = node.Value.Reader;
+            }
+        }
+        toDispose?.Dispose();
+    }
+
     public void Dispose()
     {
         lock (_lock)
@@ -102,6 +180,12 @@ public sealed class AudioReaderCache : IDisposable
                 entry.Reader?.Dispose();
             _lru.Clear();
             _map.Clear();
+            foreach (var ov in _overrides.Values)
+                ov.Reader.Dispose();
+            _overrides.Clear();
+            foreach (var clipOv in _clipOverrides.Values)
+                clipOv.Reader.Dispose();
+            _clipOverrides.Clear();
         }
     }
 }
@@ -119,6 +203,7 @@ public sealed class AudioMixer
 
     private readonly AudioReaderCache _readers;
     private readonly short[] _scratchPcm = new short[SubBlockFrames * Channels];
+    private readonly short[] _retimedScratchPcm = new short[(SubBlockFrames * 4 + 16) * Channels];
     private readonly ContribSlot[] _contribs = new ContribSlot[64];
 
     private struct ContribSlot
@@ -166,28 +251,10 @@ public sealed class AudioMixer
             for (int c = 0; c < contribCount; c++)
             {
                 ref readonly var slot = ref _contribs[c];
-                var reader = _readers.GetOrOpen(slot.Asset);
+                var reader = _readers.GetOrOpenForClip(slot.Clip, slot.Asset, out double readerOffsetSec, out bool isPreRetimed);
                 if (reader is null) continue;
 
-                double sourceOffsetSec = (blockStartSec - slot.Clip.TrackStart.Seconds) + slot.Clip.SourceIn.Seconds;
-                long startFrame = (long)Math.Round(sourceOffsetSec * SampleRate);
-
-                // Handle negative pre-roll during transition head-handle if clipped at file start
-                int dstSkipFrames = 0;
-                if (startFrame < 0)
-                {
-                    dstSkipFrames = (int)Math.Min(blockFrames, -startFrame);
-                    startFrame = 0;
-                }
-
-                int framesToRead = blockFrames - dstSkipFrames;
-                if (framesToRead <= 0) continue;
-
-                var scratchSpan = _scratchPcm.AsSpan(0, framesToRead * Channels);
-                scratchSpan.Clear();
-                int readFrames = reader.ReadFramesInt16(startFrame, scratchSpan);
-                if (readFrames <= 0) continue;
-
+                double speed = slot.Clip.EffectiveSpeed;
                 float fadeGain = ComputeClipFadeGain(slot.Clip, blockMidSec);
                 float totalGain = (float)(slot.Clip.Gain * slot.Track.Gain) * fadeGain * slot.TransitionGain;
                 if (totalGain <= 0.00001f) continue;
@@ -195,22 +262,108 @@ public sealed class AudioMixer
                 const float inv32768 = 1.0f / 32768.0f;
                 float scale = totalGain * inv32768;
 
-                int sampleBase = dstSkipFrames * Channels;
-                int totalSamples = readFrames * Channels;
-                if (reader.Channels == 2)
+                if (isPreRetimed || Math.Abs(speed - 1.0) < 1e-4)
                 {
-                    for (int i = 0; i < totalSamples; i++)
+                    double sourceOffsetSec = isPreRetimed
+                        ? (blockStartSec - slot.Clip.TrackStart.Seconds) + (slot.Clip.SourceIn.Seconds - readerOffsetSec) / speed
+                        : (blockStartSec - slot.Clip.TrackStart.Seconds) + slot.Clip.SourceIn.Seconds - readerOffsetSec;
+                    long startFrame = (long)Math.Round(sourceOffsetSec * SampleRate);
+
+                    // Handle negative pre-roll during transition head-handle if clipped at file start
+                    int dstSkipFrames = 0;
+                    if (startFrame < 0)
                     {
-                        blockOut[sampleBase + i] += scratchSpan[i] * scale;
+                        dstSkipFrames = (int)Math.Min(blockFrames, -startFrame);
+                        startFrame = 0;
+                    }
+
+                    int framesToRead = blockFrames - dstSkipFrames;
+                    if (framesToRead <= 0) continue;
+
+                    var scratchSpan = _scratchPcm.AsSpan(0, framesToRead * Channels);
+                    scratchSpan.Clear();
+                    int readFrames = reader.ReadFramesInt16(startFrame, scratchSpan);
+                    if (readFrames <= 0) continue;
+
+                    int sampleBase = dstSkipFrames * Channels;
+                    int totalSamples = readFrames * Channels;
+                    if (reader.Channels == 2)
+                    {
+                        for (int i = 0; i < totalSamples; i++)
+                        {
+                            blockOut[sampleBase + i] += scratchSpan[i] * scale;
+                        }
+                    }
+                    else
+                    {
+                        for (int f = 0; f < readFrames; f++)
+                        {
+                            float mono = scratchSpan[f] * scale;
+                            blockOut[sampleBase + f * 2] += mono;
+                            blockOut[sampleBase + f * 2 + 1] += mono;
+                        }
                     }
                 }
                 else
                 {
-                    for (int f = 0; f < readFrames; f++)
+                    // Real-time preview time-scaling: pitch-coupled linear resampling in [0.25x..4.0x], muted at extremes.
+                    if (speed < 0.25 || speed > 4.0)
+                        continue;
+
+                    double firstSrcSec = (blockStartSec - slot.Clip.TrackStart.Seconds) * speed + slot.Clip.SourceIn.Seconds - readerOffsetSec;
+                    double lastSrcSec = (blockEndSec - slot.Clip.TrackStart.Seconds) * speed + slot.Clip.SourceIn.Seconds - readerOffsetSec;
+                    long firstFrame = (long)Math.Floor(firstSrcSec * SampleRate);
+                    long lastFrame = (long)Math.Ceiling(lastSrcSec * SampleRate) + 1;
+                    long readBase = Math.Max(0L, firstFrame);
+                    if (lastFrame < readBase) continue;
+
+                    int neededFrames = (int)Math.Min(_retimedScratchPcm.Length / Channels, (lastFrame - readBase) + 2);
+                    if (neededFrames <= 0) continue;
+
+                    var retimedSpan = _retimedScratchPcm.AsSpan(0, neededFrames * Channels);
+                    retimedSpan.Clear();
+                    int readFrames = reader.ReadFramesInt16(readBase, retimedSpan);
+                    if (readFrames <= 0) continue;
+
+                    double stepFramesPerOut = speed;
+                    double srcPosBase = firstSrcSec * SampleRate - readBase;
+                    if (reader.Channels == 2)
                     {
-                        float mono = scratchSpan[f] * scale;
-                        blockOut[sampleBase + f * 2] += mono;
-                        blockOut[sampleBase + f * 2 + 1] += mono;
+                        for (int f = 0; f < blockFrames; f++)
+                        {
+                            double pos = srcPosBase + f * stepFramesPerOut;
+                            if (pos < 0.0) continue;
+                            int idx = (int)pos;
+                            if (idx >= readFrames) break;
+                            float frac = (float)(pos - idx);
+                            int i0 = idx * 2;
+                            float l0 = retimedSpan[i0];
+                            float r0 = retimedSpan[i0 + 1];
+                            if (idx + 1 < readFrames)
+                            {
+                                l0 += (retimedSpan[i0 + 2] - l0) * frac;
+                                r0 += (retimedSpan[i0 + 3] - r0) * frac;
+                            }
+                            blockOut[f * 2] += l0 * scale;
+                            blockOut[f * 2 + 1] += r0 * scale;
+                        }
+                    }
+                    else
+                    {
+                        for (int f = 0; f < blockFrames; f++)
+                        {
+                            double pos = srcPosBase + f * stepFramesPerOut;
+                            if (pos < 0.0) continue;
+                            int idx = (int)pos;
+                            if (idx >= readFrames) break;
+                            float frac = (float)(pos - idx);
+                            float m0 = retimedSpan[idx];
+                            if (idx + 1 < readFrames)
+                                m0 += (retimedSpan[idx + 1] - m0) * frac;
+                            float scaled = m0 * scale;
+                            blockOut[f * 2] += scaled;
+                            blockOut[f * 2 + 1] += scaled;
+                        }
                     }
                 }
             }

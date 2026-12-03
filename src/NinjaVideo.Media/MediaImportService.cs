@@ -25,10 +25,15 @@ public sealed class MediaImportService : IDisposable
     private readonly Action<Action> _dispatchToUi;
 
     private readonly ConcurrentDictionary<Guid, PendingImportItem> _pendingImports = new();
+    private readonly ConcurrentDictionary<Guid, (bool SkipVideoProxy, bool ExtractAudio)> _importModeByPendingId = new();
+    private readonly ConcurrentDictionary<Guid, byte> _activeVideoProxyAssets = new();
     private readonly ConcurrentDictionary<Guid, int> _decoderGenerations = new();
     private readonly ConcurrentQueue<JobRecord> _jobHistory = new();
 
     private Func<Guid, int>? _timelineRelevanceSelector;
+
+    public bool DirectMode { get; set; }
+    public bool AutoExtractAudio { get; set; } = true;
 
     public MediaImportService(
         AppDataPaths? appPaths = null,
@@ -93,8 +98,11 @@ public sealed class MediaImportService : IDisposable
         _timelineRelevanceSelector = selector;
     }
 
+    public bool IsVideoProxyActive(Guid assetId) => _activeVideoProxyAssets.ContainsKey(assetId);
+
     public void DismissPendingImport(Guid id)
     {
+        _importModeByPendingId.TryRemove(id, out _);
         if (_pendingImports.TryRemove(id, out _))
             PendingImportsChanged?.Invoke();
     }
@@ -119,13 +127,20 @@ public sealed class MediaImportService : IDisposable
         return null;
     }
 
-    public void ImportFiles(IEnumerable<string> filePaths, ProjectSession session)
+    public void ImportFiles(
+        IEnumerable<string> filePaths,
+        ProjectSession session,
+        bool? directModeOverride = null,
+        bool? autoExtractAudioOverride = null)
     {
         if (_ffprobe is null || _binaries is null)
         {
             Notification?.Invoke("FFmpeg/ffprobe binaries not found. Place them in tools/ffmpeg/ or on PATH.");
             return;
         }
+
+        bool skipVideoProxy = directModeOverride ?? DirectMode;
+        bool extractAudio = autoExtractAudioOverride ?? AutoExtractAudio;
 
         var existingPaths = new HashSet<string>(
             session.Document.Assets.Select(a => a.OriginalPath),
@@ -148,6 +163,7 @@ public sealed class MediaImportService : IDisposable
                 ErrorSummary: null);
 
             _pendingImports[pending.Id] = pending;
+            _importModeByPendingId[pending.Id] = (skipVideoProxy, extractAudio);
             PendingImportsChanged?.Invoke();
             EnqueueProbeAndPipeline(pending, session);
         }
@@ -173,7 +189,7 @@ public sealed class MediaImportService : IDisposable
             }
 
             string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
-            _cacheManager.TouchCacheAccess(cacheId);
+            _cacheManager.TouchCacheAccess(cacheId, asset.OriginalPath);
 
             if (asset.Kind == MediaKind.Video && File.Exists(_cachePaths.GetProxyPath(cacheId)))
             {
@@ -218,7 +234,7 @@ public sealed class MediaImportService : IDisposable
                         ctx.CancellationToken).ConfigureAwait(false);
 
                     string cacheId = AssetFingerprint.GetCacheId(probe.Asset.Fingerprint);
-                    _cacheManager.TouchCacheAccess(cacheId);
+                    _cacheManager.TouchCacheAccess(cacheId, probe.Asset.OriginalPath);
 
                     bool alreadyHasFullProxy = probe.Asset.Kind == MediaKind.Video &&
                                                File.Exists(_cachePaths.GetProxyPath(cacheId));
@@ -230,6 +246,7 @@ public sealed class MediaImportService : IDisposable
                     };
 
                     _pendingImports.TryRemove(pending.Id, out _);
+                    _importModeByPendingId.TryRemove(pending.Id, out var importOpts);
                     _dispatchToUi(() =>
                     {
                         if (!session.Document.Assets.Any(a => a.Id == readyAsset.Id))
@@ -237,12 +254,13 @@ public sealed class MediaImportService : IDisposable
                     });
                     PendingImportsChanged?.Invoke();
 
-                    QueueDerivedJobs(readyAsset, probe.RecommendedProxyFps, session);
+                    QueueDerivedJobs(readyAsset, probe.RecommendedProxyFps, session, importOpts.SkipVideoProxy, importOpts.ExtractAudio);
                     return new JobOutcome(true);
                 }
                 catch (OperationCanceledException)
                 {
                     _pendingImports.TryRemove(pending.Id, out _);
+                    _importModeByPendingId.TryRemove(pending.Id, out _);
                     PendingImportsChanged?.Invoke();
                     return new JobOutcome(false, ErrorTail: "Cancelled");
                 }
@@ -264,53 +282,181 @@ public sealed class MediaImportService : IDisposable
         });
     }
 
-    private void QueueDerivedJobs(MediaAsset asset, Rational proxyFps, ProjectSession session)
+    public bool QueueVideoProxyForAsset(MediaAsset asset, ProjectSession session)
     {
-        if (_binaries is null || _hwProbe is null) return;
+        if (_binaries is null || _hwProbe is null) return false;
+        if (asset.Kind != MediaKind.Video || string.IsNullOrWhiteSpace(asset.Fingerprint) || !File.Exists(asset.OriginalPath))
+            return false;
+
+        string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        if (File.Exists(_cachePaths.GetProxyPath(cacheId)))
+            return false;
+
+        _cacheManager.TouchCacheAccess(cacheId, asset.OriginalPath);
+        return EnqueueVideoProxyJobs(asset, asset.SourceFps, session, priorDelayIsLong: asset.Duration.Seconds > 15.0, forceUserVisible: true);
+    }
+
+    public bool QueueAudioExtractForAsset(MediaAsset asset, ProjectSession session)
+    {
+        if (_binaries is null || !asset.HasAudio || asset.Kind == MediaKind.Image) return false;
+        if (string.IsNullOrWhiteSpace(asset.Fingerprint) || !File.Exists(asset.OriginalPath)) return false;
+
+        string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        _cacheManager.TouchCacheAccess(cacheId, asset.OriginalPath);
+        EnqueueAudioAndWaveformJobs(asset, session);
+        return true;
+    }
+
+    private void EnqueueAudioAndWaveformJobs(MediaAsset asset, ProjectSession session)
+    {
+        if (_binaries is null || !asset.HasAudio || asset.Kind == MediaKind.Image) return;
+
+        _jobFarm.Enqueue(new MediaJob
+        {
+            AssetId = asset.Id,
+            Kind = "audio-cache",
+            Lane = JobLane.Light,
+            Priority = JobPriority.Import,
+            RunAsync = ctx => MediaJobs.RunAudioCacheAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx),
+            OnCompleted = rec =>
+            {
+                if (!rec.Succeeded)
+                {
+                    if (asset.Kind == MediaKind.Audio)
+                    {
+                        _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
+                        {
+                            State = AssetState.Quarantined,
+                            ErrorSummary = rec.ErrorTail
+                        }));
+                    }
+                    Notification?.Invoke($"Audio cache failed for '{Path.GetFileName(asset.OriginalPath)}': {rec.ErrorTail}");
+                }
+            }
+        });
+
+        _jobFarm.Enqueue(new MediaJob
+        {
+            AssetId = asset.Id,
+            Kind = "waveform",
+            Lane = JobLane.Light,
+            Priority = JobPriority.Import,
+            RunAsync = ctx => MediaJobs.RunWaveformAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx),
+            OnCompleted = rec =>
+            {
+                if (!rec.Succeeded)
+                {
+                    Notification?.Invoke($"Waveform extraction failed for '{Path.GetFileName(asset.OriginalPath)}': {rec.ErrorTail}");
+                }
+            }
+        });
+    }
+
+    private bool EnqueueVideoProxyJobs(
+        MediaAsset asset,
+        Rational proxyFps,
+        ProjectSession session,
+        bool priorDelayIsLong,
+        bool forceUserVisible)
+    {
+        if (_binaries is null || _hwProbe is null) return false;
+        if (!_activeVideoProxyAssets.TryAdd(asset.Id, 0))
+            return false;
+
         string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
 
-        if (asset.Kind is MediaKind.Video or MediaKind.Audio && asset.HasAudio)
+        if (priorDelayIsLong && !File.Exists(_cachePaths.GetHeadProxyPath(cacheId)))
         {
             _jobFarm.Enqueue(new MediaJob
             {
                 AssetId = asset.Id,
-                Kind = "audio-cache",
-                Lane = JobLane.Light,
-                Priority = JobPriority.Import,
-                RunAsync = ctx => MediaJobs.RunAudioCacheAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx),
-                OnCompleted = rec =>
-                {
-                    if (!rec.Succeeded)
-                    {
-                        if (asset.Kind == MediaKind.Audio)
-                        {
-                            _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
-                            {
-                                State = AssetState.Quarantined,
-                                ErrorSummary = rec.ErrorTail
-                            }));
-                        }
-                        Notification?.Invoke($"Audio cache failed for '{Path.GetFileName(asset.OriginalPath)}': {rec.ErrorTail}");
-                    }
-                }
-            });
-
-            _jobFarm.Enqueue(new MediaJob
-            {
-                AssetId = asset.Id,
-                Kind = "waveform",
-                Lane = JobLane.Light,
-                Priority = JobPriority.Import,
-                RunAsync = ctx => MediaJobs.RunWaveformAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx),
-                OnCompleted = rec =>
-                {
-                    if (!rec.Succeeded)
-                    {
-                        Notification?.Invoke($"Waveform extraction failed for '{Path.GetFileName(asset.OriginalPath)}': {rec.ErrorTail}");
-                    }
-                }
+                Kind = "proxy-head",
+                Lane = JobLane.Transcode,
+                Priority = JobPriority.UserVisible,
+                RunAsync = ctx => MediaJobs.RunProxyTranscodeAsync(
+                    _binaries.FfmpegPath, asset, proxyFps, _cachePaths, _hwProbe, headOnly: true, ctx)
             });
         }
+
+        _jobFarm.Enqueue(new MediaJob
+        {
+            AssetId = asset.Id,
+            Kind = "proxy-full",
+            Lane = JobLane.Transcode,
+            Priority = (!priorDelayIsLong || forceUserVisible) ? JobPriority.UserVisible : JobPriority.Import,
+            DynamicOrder = () => _timelineRelevanceSelector?.Invoke(asset.Id) ?? 100,
+            RunAsync = async ctx =>
+            {
+                _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
+                {
+                    State = AssetState.Transcoding
+                }));
+                return await MediaJobs.RunProxyTranscodeAsync(
+                    _binaries.FfmpegPath, asset, proxyFps, _cachePaths, _hwProbe, headOnly: false, ctx).ConfigureAwait(false);
+            },
+            OnProgress = pct =>
+            {
+                _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
+                {
+                    State = AssetState.Transcoding,
+                    ProxyProgressPercent = pct
+                }));
+            },
+            OnCompleted = rec =>
+            {
+                _activeVideoProxyAssets.TryRemove(asset.Id, out _);
+                if (rec.Succeeded)
+                {
+                    _cacheManager.TouchCacheAccess(cacheId, asset.OriginalPath);
+                    int gen = _decoderGenerations.AddOrUpdate(asset.Id, 1, (_, prev) => prev + 1);
+                    DecoderGenerationBumped?.Invoke(asset.Id, gen);
+
+                    _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
+                    {
+                        State = AssetState.ReadyWithProxy,
+                        ProxyProgressPercent = 100,
+                        ErrorSummary = null
+                    }));
+
+                    _jobFarm.Enqueue(new MediaJob
+                    {
+                        AssetId = asset.Id,
+                        Kind = "thumbs",
+                        Lane = JobLane.Light,
+                        Priority = JobPriority.UserVisible,
+                        RunAsync = ctx => MediaJobs.RunThumbnailsAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx)
+                    });
+                }
+                else
+                {
+                    _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
+                    {
+                        State = AssetState.Ready,
+                        ProxyProgressPercent = 0,
+                        ErrorSummary = rec.ErrorTail
+                    }));
+                    Notification?.Invoke($"Proxy transcode failed for '{Path.GetFileName(asset.OriginalPath)}'.");
+                }
+            }
+        });
+
+        return true;
+    }
+
+    private void QueueDerivedJobs(
+        MediaAsset asset,
+        Rational proxyFps,
+        ProjectSession session,
+        bool? skipVideoProxyOverride = null,
+        bool? extractAudioOverride = null)
+    {
+        if (_binaries is null || _hwProbe is null) return;
+        string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        bool skipVideoProxy = skipVideoProxyOverride ?? DirectMode;
+        bool extractAudio = extractAudioOverride ?? AutoExtractAudio;
+
+        if (extractAudio)
+            EnqueueAudioAndWaveformJobs(asset, session);
 
         if (asset.Kind == MediaKind.Image)
         {
@@ -330,81 +476,21 @@ public sealed class MediaImportService : IDisposable
         bool hasFullProxy = File.Exists(_cachePaths.GetProxyPath(cacheId));
         if (!hasFullProxy)
         {
-            bool isLongClip = asset.Duration.Seconds > 15.0;
-
-            // Phase 1: ~15 s head proxy for long clips at UserVisible priority (round-robin ahead of phase 2)
-            if (isLongClip && !File.Exists(_cachePaths.GetHeadProxyPath(cacheId)))
+            if (skipVideoProxy)
             {
                 _jobFarm.Enqueue(new MediaJob
                 {
                     AssetId = asset.Id,
-                    Kind = "proxy-head",
-                    Lane = JobLane.Transcode,
+                    Kind = "poster-thumb",
+                    Lane = JobLane.Light,
                     Priority = JobPriority.UserVisible,
-                    RunAsync = ctx => MediaJobs.RunProxyTranscodeAsync(
-                        _binaries.FfmpegPath, asset, proxyFps, _cachePaths, _hwProbe, headOnly: true, ctx)
+                    RunAsync = ctx => MediaJobs.RunQuickBinPosterAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx)
                 });
             }
-
-            // Phase 2 (or Phase 1 boost for short <=15s clips): full proxy
-            _jobFarm.Enqueue(new MediaJob
+            else
             {
-                AssetId = asset.Id,
-                Kind = "proxy-full",
-                Lane = JobLane.Transcode,
-                Priority = isLongClip ? JobPriority.Import : JobPriority.UserVisible,
-                DynamicOrder = () => _timelineRelevanceSelector?.Invoke(asset.Id) ?? 100,
-                RunAsync = async ctx =>
-                {
-                    _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
-                    {
-                        State = AssetState.Transcoding
-                    }));
-                    return await MediaJobs.RunProxyTranscodeAsync(
-                        _binaries.FfmpegPath, asset, proxyFps, _cachePaths, _hwProbe, headOnly: false, ctx).ConfigureAwait(false);
-                },
-                OnProgress = pct =>
-                {
-                    _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
-                    {
-                        State = AssetState.Transcoding,
-                        ProxyProgressPercent = pct
-                    }));
-                },
-                OnCompleted = rec =>
-                {
-                    if (rec.Succeeded)
-                    {
-                        int gen = _decoderGenerations.AddOrUpdate(asset.Id, 1, (_, prev) => prev + 1);
-                        DecoderGenerationBumped?.Invoke(asset.Id, gen);
-
-                        _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
-                        {
-                            State = AssetState.ReadyWithProxy,
-                            ProxyProgressPercent = 100,
-                            ErrorSummary = null
-                        }));
-
-                        _jobFarm.Enqueue(new MediaJob
-                        {
-                            AssetId = asset.Id,
-                            Kind = "thumbs",
-                            Lane = JobLane.Light,
-                            Priority = JobPriority.UserVisible,
-                            RunAsync = ctx => MediaJobs.RunThumbnailsAsync(_binaries.FfmpegPath, asset, _cachePaths, ctx)
-                        });
-                    }
-                    else
-                    {
-                        _dispatchToUi(() => session.UpdateAssetRuntime(asset.Id, a => a with
-                        {
-                            State = AssetState.Quarantined,
-                            ErrorSummary = rec.ErrorTail
-                        }));
-                        Notification?.Invoke($"Proxy transcode failed for '{Path.GetFileName(asset.OriginalPath)}'.");
-                    }
-                }
-            });
+                EnqueueVideoProxyJobs(asset, proxyFps, session, priorDelayIsLong: asset.Duration.Seconds > 15.0, forceUserVisible: false);
+            }
         }
         else if (!File.Exists(Path.Combine(_cachePaths.GetThumbsDir(cacheId), ".complete")))
         {

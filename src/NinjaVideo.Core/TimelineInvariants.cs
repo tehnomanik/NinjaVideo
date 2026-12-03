@@ -57,8 +57,24 @@ public static class TimelineInvariants
             {
                 errors.Add($"Clip {clip.Id} fades ({clip.FadeIn + clip.FadeOut}) exceed Length ({clip.Length}).");
             }
+            if (!double.IsFinite(clip.Scale) || clip.Scale <= 0.0 || clip.Scale > 8.0)
+            {
+                errors.Add($"Clip {clip.Id} has invalid Scale ({clip.Scale}).");
+            }
+            if (!double.IsFinite(clip.OffsetX) || !double.IsFinite(clip.OffsetY) || !double.IsFinite(clip.RotationDegrees))
+            {
+                errors.Add($"Clip {clip.Id} has non-finite transform offset/rotation.");
+            }
+            if (!double.IsFinite(clip.Opacity) || clip.Opacity < 0.0 || clip.Opacity > 1.0)
+            {
+                errors.Add($"Clip {clip.Id} has invalid Opacity ({clip.Opacity}).");
+            }
+            if (!double.IsFinite(clip.Speed) || clip.Speed < Clip.MinSpeed || clip.Speed > Clip.MaxSpeed)
+            {
+                errors.Add($"Clip {clip.Id} has invalid Speed ({clip.Speed}).");
+            }
 
-            // Invariant 1: SourceIn + Length <= asset.Duration (exempt for Image)
+            // Invariant 1: SourceIn + SourceSpan <= asset.Duration (exempt for Image)
             if (asset.Kind == MediaKind.Image)
             {
                 if (clip.SourceIn != TimeCode.Zero)
@@ -72,9 +88,9 @@ public static class TimelineInvariants
                 {
                     errors.Add($"Clip {clip.Id} has negative SourceIn ({clip.SourceIn}).");
                 }
-                if (clip.SourceIn + clip.Length > asset.Duration)
+                if (clip.SourceIn + clip.SourceSpan > asset.Duration + TimeCode.FromFlicks(1000))
                 {
-                    errors.Add($"Clip {clip.Id} source range [{clip.SourceIn}..{clip.SourceIn + clip.Length}] exceeds asset duration {asset.Duration}.");
+                    errors.Add($"Clip {clip.Id} source range [{clip.SourceIn}..{clip.SourceIn + clip.SourceSpan}] exceeds asset duration {asset.Duration}.");
                 }
             }
         }
@@ -136,7 +152,7 @@ public static class TimelineInvariants
             var half = tr.Duration / 2;
             if (assets.TryGetValue(left.AssetId, out var leftAsset) && leftAsset.Kind != MediaKind.Image)
             {
-                var tailHandle = leftAsset.Duration - (left.SourceIn + left.Length);
+                var tailHandle = left.GetTailTimelineHandle(leftAsset);
                 if (half > tailHandle)
                 {
                     errors.Add($"Transition {tr.Id} needs larger left tail handle ({tailHandle} < {half}).");
@@ -144,7 +160,7 @@ public static class TimelineInvariants
             }
             if (assets.TryGetValue(right.AssetId, out var rightAsset) && rightAsset.Kind != MediaKind.Image)
             {
-                var headHandle = right.SourceIn;
+                var headHandle = right.GetHeadTimelineHandle(rightAsset);
                 if (half > headHandle)
                 {
                     errors.Add($"Transition {tr.Id} needs larger right head handle ({headHandle} < {half}).");

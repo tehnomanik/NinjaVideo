@@ -87,7 +87,12 @@ public partial class App : Application
                             {
                                 if (_shuttingDown) return;
                             }
-                            vm.AttachPlayback(pb);
+                            vm.AttachPlayback(pb, (assetId, fp, origPath) =>
+                            {
+                                _frameResolver?.ReleaseAsset(assetId, origPath);
+                                if (!string.IsNullOrWhiteSpace(fp))
+                                    _audioReaders?.InvalidateAsset(fp);
+                            });
                         });
                     }
                 });

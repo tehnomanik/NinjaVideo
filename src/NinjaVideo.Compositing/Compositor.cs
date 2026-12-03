@@ -87,8 +87,8 @@ public sealed class Compositor : ICompositor, IDisposable
                     trRight, rightAsset, timelineTime, snapshot.Version, resolver,
                     ref anyStale, ref worstStaleMs, ref activeLayers, ref drawnLayers, out float alphaB);
 
-                bool directA = CanBlendDirect(resA, alphaA, target.Width, target.Height);
-                bool directB = CanBlendDirect(resB, alphaB, target.Width, target.Height);
+                bool directA = CanBlendDirect(trLeft, resA, alphaA, target.Width, target.Height);
+                bool directB = CanBlendDirect(trRight, resB, alphaB, target.Width, target.Height);
 
                 if (directA && directB && prevDrawn == 0)
                 {
@@ -111,13 +111,13 @@ public sealed class Compositor : ICompositor, IDisposable
                     using (var canvasA = new SKCanvas(_scratchA!))
                     {
                         canvasA.Clear(SKColors.Black);
-                        DrawResolvedToCanvas(canvasA, target.Width, target.Height, resA, alphaA, paint);
+                        DrawResolvedToCanvas(canvasA, target.Width, target.Height, doc.Settings, trLeft, resA, alphaA, paint);
                     }
 
                     using (var canvasB = new SKCanvas(_scratchB!))
                     {
                         canvasB.Clear(SKColors.Black);
-                        DrawResolvedToCanvas(canvasB, target.Width, target.Height, resB, alphaB, paint);
+                        DrawResolvedToCanvas(canvasB, target.Width, target.Height, doc.Settings, trRight, resB, alphaB, paint);
                     }
 
                     if (prevDrawn == 0)
@@ -151,7 +151,7 @@ public sealed class Compositor : ICompositor, IDisposable
             if (asset is null) continue;
 
             RenderClipToCanvas(
-                canvas, target.Width, target.Height,
+                canvas, target.Width, target.Height, doc.Settings,
                 activeClip, asset, timelineTime, snapshot.Version, resolver, paint,
                 ref anyStale, ref worstStaleMs, ref activeLayers, ref drawnLayers);
         }
@@ -174,7 +174,9 @@ public sealed class Compositor : ICompositor, IDisposable
         activeLayers++;
         TimeCode sourceTime = asset.Kind == MediaKind.Image
             ? TimeCode.Zero
-            : TimeCode.Max(TimeCode.Zero, clip.SourceIn + (timelineTime - clip.TrackStart));
+            : TimeCode.Max(
+                TimeCode.Zero,
+                clip.SourceIn + TimeCode.FromFlicks((long)Math.Round((timelineTime - clip.TrackStart).Flicks * clip.EffectiveSpeed)));
 
         var resolved = resolver.ResolveVideoFrame(asset, sourceTime, snapshotVersion, allowStale: true, clip.Id);
         if (!resolved.IsValid)
@@ -200,7 +202,15 @@ public sealed class Compositor : ICompositor, IDisposable
         return resolved;
     }
 
-    private static bool CanBlendDirect(in ResolvedFrame frame, float alpha, int dstWidth, int dstHeight) =>
+    private static bool HasNonDefaultTransform(Clip clip) =>
+        clip.FillFrame ||
+        Math.Abs(clip.Scale - 1.0) >= 1e-4 ||
+        Math.Abs(clip.OffsetX) >= 1e-3 ||
+        Math.Abs(clip.OffsetY) >= 1e-3 ||
+        Math.Abs(clip.RotationDegrees) >= 1e-3;
+
+    private static bool CanBlendDirect(Clip clip, in ResolvedFrame frame, float alpha, int dstWidth, int dstHeight) =>
+        !HasNonDefaultTransform(clip) &&
         frame.PinnedBuffer is { } buf &&
         alpha >= 0.999f &&
         buf.Width == dstWidth &&
@@ -228,6 +238,8 @@ public sealed class Compositor : ICompositor, IDisposable
         SKCanvas canvas,
         int dstWidth,
         int dstHeight,
+        ProjectSettings settings,
+        Clip clip,
         in ResolvedFrame resolved,
         float alpha,
         SKPaint paint)
@@ -235,8 +247,53 @@ public sealed class Compositor : ICompositor, IDisposable
         if (!resolved.IsValid || alpha <= 0.001f) return;
 
         paint.Color = new SKColor(255, 255, 255, (byte)Math.Clamp((int)Math.Round(alpha * 255f), 0, 255));
-        var dstRect = ComputeLetterboxRect(resolved.Width, resolved.Height, dstWidth, dstHeight);
+        var dstRect = ComputeMediaRect(resolved.Width, resolved.Height, dstWidth, dstHeight, clip.FillFrame);
 
+        double scale = double.IsFinite(clip.Scale) ? Math.Clamp(clip.Scale, 0.05, 8.0) : 1.0;
+        double rot = double.IsFinite(clip.RotationDegrees) ? clip.RotationDegrees : 0.0;
+        double offX = double.IsFinite(clip.OffsetX) ? clip.OffsetX : 0.0;
+        double offY = double.IsFinite(clip.OffsetY) ? clip.OffsetY : 0.0;
+
+        bool hasRot = Math.Abs(rot) >= 1e-3;
+        bool needsMatrix = hasRot || Math.Abs(scale - 1.0) >= 1e-4 || Math.Abs(offX) >= 1e-3 || Math.Abs(offY) >= 1e-3;
+
+        bool prevAa = paint.IsAntialias;
+        if (hasRot)
+            paint.IsAntialias = true;
+
+        try
+        {
+            if (needsMatrix)
+            {
+                int save = canvas.Save();
+                float cx = dstWidth * 0.5f;
+                float cy = dstHeight * 0.5f;
+                float tx = (float)(offX * dstWidth / Math.Max(1, settings.Width));
+                float ty = (float)(offY * dstHeight / Math.Max(1, settings.Height));
+
+                canvas.Translate(cx + tx, cy + ty);
+                if (hasRot)
+                    canvas.RotateDegrees((float)rot);
+                if (Math.Abs(scale - 1.0) >= 1e-4)
+                    canvas.Scale((float)scale, (float)scale);
+                canvas.Translate(-cx, -cy);
+
+                DrawFrameBitmap(canvas, dstRect, resolved, paint);
+                canvas.RestoreToCount(save);
+            }
+            else
+            {
+                DrawFrameBitmap(canvas, dstRect, resolved, paint);
+            }
+        }
+        finally
+        {
+            paint.IsAntialias = prevAa;
+        }
+    }
+
+    private static void DrawFrameBitmap(SKCanvas canvas, SKRect dstRect, in ResolvedFrame resolved, SKPaint paint)
+    {
         if (resolved.PinnedBuffer is not null)
         {
             using var wrapper = new SKBitmap();
@@ -254,6 +311,7 @@ public sealed class Compositor : ICompositor, IDisposable
         SKCanvas canvas,
         int dstWidth,
         int dstHeight,
+        ProjectSettings settings,
         Clip clip,
         MediaAsset asset,
         TimeCode timelineTime,
@@ -268,7 +326,7 @@ public sealed class Compositor : ICompositor, IDisposable
         using var resolved = ResolveClipFrame(
             clip, asset, timelineTime, snapshotVersion, resolver,
             ref anyStale, ref worstStaleMs, ref activeLayers, ref drawnLayers, out float alpha);
-        DrawResolvedToCanvas(canvas, dstWidth, dstHeight, resolved, alpha, paint);
+        DrawResolvedToCanvas(canvas, dstWidth, dstHeight, settings, clip, resolved, alpha, paint);
     }
 
     private void EnsureScratchBitmapsLocked(int width, int height)
@@ -298,7 +356,10 @@ public sealed class Compositor : ICompositor, IDisposable
         return null;
     }
 
-    public static SKRect ComputeLetterboxRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
+    public static SKRect ComputeLetterboxRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight) =>
+        ComputeMediaRect(srcWidth, srcHeight, dstWidth, dstHeight, fillFrame: false);
+
+    public static SKRect ComputeMediaRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight, bool fillFrame)
     {
         if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
             return SKRect.Empty;
@@ -307,7 +368,8 @@ public sealed class Compositor : ICompositor, IDisposable
         float dstAspect = (float)dstWidth / dstHeight;
 
         float w, h;
-        if (srcAspect > dstAspect)
+        bool fitByWidth = fillFrame ? srcAspect < dstAspect : srcAspect > dstAspect;
+        if (fitByWidth)
         {
             w = dstWidth;
             h = dstWidth / srcAspect;
@@ -330,7 +392,7 @@ public sealed class Compositor : ICompositor, IDisposable
         double fadeIn = clip.FadeIn.Seconds;
         double fadeOut = clip.FadeOut.Seconds;
 
-        float alpha = 1.0f;
+        float alpha = double.IsFinite(clip.Opacity) ? (float)Math.Clamp(clip.Opacity, 0.0, 1.0) : 1.0f;
         if (fadeIn > 0.0 && rel >= 0.0 && rel < fadeIn)
             alpha *= (float)Math.Clamp(rel / fadeIn, 0.0, 1.0);
         if (fadeOut > 0.0 && rel > len - fadeOut)

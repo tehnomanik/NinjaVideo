@@ -37,6 +37,7 @@ public sealed class CommandStack
     }
 
     public TimelineDocument Document => _document;
+    public TimelineDocument? TransactionBaseDocument => _txBaseDocument;
     public TimelineSnapshot PublishedSnapshot => Volatile.Read(ref _published);
     public long Version => _version;
     public bool IsInTransaction => _txTitle is not null;

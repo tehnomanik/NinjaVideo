@@ -17,6 +17,8 @@ namespace NinjaVideo.Core;
 [JsonDerivedType(typeof(DeleteClipCommand), "delete_clip")]
 [JsonDerivedType(typeof(DetachAudioCommand), "detach_audio")]
 [JsonDerivedType(typeof(SetClipPropsCommand), "set_clip_props")]
+[JsonDerivedType(typeof(SetClipTransformCommand), "set_clip_transform")]
+[JsonDerivedType(typeof(SetClipSpeedCommand), "set_clip_speed")]
 [JsonDerivedType(typeof(CloseGapCommand), "close_gap")]
 [JsonDerivedType(typeof(AddTransitionCommand), "add_transition")]
 [JsonDerivedType(typeof(SetTransitionCommand), "set_transition")]
@@ -117,7 +119,7 @@ internal static class CommandHelpers
 
         if (leftAsset.Kind != MediaKind.Image)
         {
-            var tailHandle = leftAsset.Duration - (left.SourceIn + left.Length);
+            var tailHandle = left.GetTailTimelineHandle(leftAsset);
             if (half > tailHandle)
             {
                 long missingFrames = (half - tailHandle).TotalFrames(fps);
@@ -126,7 +128,7 @@ internal static class CommandHelpers
         }
         if (rightAsset.Kind != MediaKind.Image)
         {
-            var headHandle = right.SourceIn;
+            var headHandle = right.GetHeadTimelineHandle(rightAsset);
             if (half > headHandle)
             {
                 long missingFrames = (half - headHandle).TotalFrames(fps);
@@ -399,10 +401,12 @@ public sealed record AddClipCommand(Clip Clip) : ITimelineCommand
             ? TimeCode.Zero
             : TimeCode.Max(TimeCode.Zero, Clip.SourceIn.QuantizeToFrameGrid(fps));
 
+        var speed = Clip.EffectiveSpeed;
         var length = TimeCode.Max(TimeCode.FromFrames(1, fps), Clip.Length.QuantizeToFrameGrid(fps));
-        if (asset.Kind != MediaKind.Image && sourceIn + length > asset.Duration)
+        if (asset.Kind != MediaKind.Image &&
+            sourceIn + TimeCode.FromFlicks((long)Math.Round(length.Flicks * speed)) > asset.Duration)
         {
-            length = (asset.Duration - sourceIn).QuantizeFloor(fps);
+            length = TimeCode.FromFlicks((long)Math.Floor((asset.Duration - sourceIn).Flicks / speed)).QuantizeFloor(fps);
             if (length <= TimeCode.Zero)
                 throw new InvalidOperationException("Clip length does not fit within asset duration.");
         }
@@ -423,7 +427,8 @@ public sealed record AddClipCommand(Clip Clip) : ITimelineCommand
             TrackStart = trackStart,
             Gain = Math.Clamp(Clip.Gain, 0.0, 4.0),
             FadeIn = fadeIn,
-            FadeOut = fadeOut
+            FadeOut = fadeOut,
+            Speed = speed
         };
 
         var nextClips = CommandHelpers.SortClips(doc, doc.Clips.Add(normalized));
@@ -562,18 +567,21 @@ public sealed record TrimClipCommand(
             var newTrackStart = TimeCode.Clamp(clip.TrackStart + qDelta, minStart, maxStart);
             var actualDelta = newTrackStart - clip.TrackStart;
 
-            if (asset.Kind != MediaKind.Image)
+            if (asset.Kind != MediaKind.Image && actualDelta < TimeCode.Zero)
             {
-                var newSourceIn = clip.SourceIn + actualDelta;
-                if (newSourceIn < TimeCode.Zero)
+                var maxOutward = clip.GetHeadTimelineHandle(asset).QuantizeFloor(fps);
+                if (actualDelta < -maxOutward)
                 {
-                    actualDelta -= newSourceIn; // clamp so SourceIn >= 0
+                    actualDelta = -maxOutward;
                     newTrackStart = clip.TrackStart + actualDelta;
                 }
             }
 
             var newLength = clip.Length - actualDelta;
-            var newSourceInFinal = asset.Kind == MediaKind.Image ? TimeCode.Zero : clip.SourceIn + actualDelta;
+            var srcDelta = TimeCode.FromFlicks((long)Math.Round(actualDelta.Flicks * clip.EffectiveSpeed));
+            var newSourceInFinal = asset.Kind == MediaKind.Image
+                ? TimeCode.Zero
+                : TimeCode.Max(TimeCode.Zero, clip.SourceIn + srcDelta);
 
             var fadeIn = TimeCode.Min(clip.FadeIn, newLength);
             var fadeOut = TimeCode.Min(clip.FadeOut, newLength - fadeIn);
@@ -600,9 +608,11 @@ public sealed record TrimClipCommand(
             var newLength = clip.Length + qDelta;
             if (newLength < minLen) newLength = minLen;
 
-            if (asset.Kind != MediaKind.Image && clip.SourceIn + newLength > asset.Duration)
+            if (asset.Kind != MediaKind.Image)
             {
-                newLength = (asset.Duration - clip.SourceIn).QuantizeFloor(fps);
+                var maxLen = TimeCode.FromFlicks((long)Math.Floor((asset.Duration - clip.SourceIn).Flicks / clip.EffectiveSpeed)).QuantizeFloor(fps);
+                if (newLength > maxLen)
+                    newLength = maxLen;
             }
             if (!Ripple && nextNeighbor is not null && clip.TrackStart + newLength > nextNeighbor.TrackStart)
             {
@@ -698,7 +708,9 @@ public sealed record SplitClipCommand(
         {
             Id = NewRightClipId,
             TrackStart = t,
-            SourceIn = asset.Kind == MediaKind.Image ? TimeCode.Zero : clip.SourceIn + leftLen,
+            SourceIn = asset.Kind == MediaKind.Image
+                ? TimeCode.Zero
+                : TimeCode.Min(asset.Duration, clip.SourceIn + TimeCode.FromFlicks((long)Math.Round(leftLen.Flicks * clip.EffectiveSpeed))),
             Length = rightLen,
             FadeIn = rightFadeIn,
             FadeOut = rightFadeOut
@@ -836,7 +848,8 @@ public sealed record DetachAudioCommand(
             Gain: vClip.Gain,
             FadeIn: vClip.FadeIn,
             FadeOut: vClip.FadeOut,
-            MuteSourceAudio: false);
+            MuteSourceAudio: false,
+            Speed: vClip.EffectiveSpeed);
 
         var nextClips = CommandHelpers.SortClips(
             doc,
@@ -903,6 +916,149 @@ public sealed record SetClipPropsCommand(
             throw new InvalidOperationException("SetClipPropsCommand must be bound before reverting.");
         var nextClips = CommandHelpers.SortClips(doc, doc.Clips.Where(c => c.Id != ClipId).Append(PreviousClip));
         return doc with { Clips = nextClips };
+    }
+}
+
+public sealed record SetClipTransformCommand(
+    Guid ClipId,
+    double Scale,
+    double OffsetX,
+    double OffsetY,
+    double RotationDegrees,
+    double Opacity,
+    bool FillFrame,
+    [property: JsonIgnore] Clip? PreviousClip = null) : ITimelineCommand
+{
+    [JsonIgnore] public string Title => "Adjust clip transform";
+
+    public ITimelineCommand Bind(TimelineDocument doc)
+    {
+        var prev = doc.Clips.FirstOrDefault(c => c.Id == ClipId)
+            ?? throw new InvalidOperationException($"Clip {ClipId} not found.");
+        return this with { PreviousClip = prev };
+    }
+
+    public TimelineDocument Apply(TimelineDocument doc)
+    {
+        var clip = doc.Clips.FirstOrDefault(c => c.Id == ClipId)
+            ?? throw new InvalidOperationException($"Clip {ClipId} not found.");
+
+        var updated = clip with
+        {
+            Scale = ClampFinite(Scale, 0.05, 8.0, 1.0),
+            OffsetX = ClampFinite(OffsetX, -8000.0, 8000.0, 0.0),
+            OffsetY = ClampFinite(OffsetY, -8000.0, 8000.0, 0.0),
+            RotationDegrees = ClampFinite(RotationDegrees, -360.0, 360.0, 0.0),
+            Opacity = ClampFinite(Opacity, 0.0, 1.0, 1.0),
+            FillFrame = FillFrame
+        };
+
+        var nextClips = CommandHelpers.SortClips(doc, doc.Clips.Where(c => c.Id != ClipId).Append(updated));
+        var nextDoc = doc with { Clips = nextClips };
+        TimelineInvariants.EnsureValid(nextDoc);
+        return nextDoc;
+    }
+
+    public TimelineDocument Revert(TimelineDocument doc)
+    {
+        if (PreviousClip is null)
+            throw new InvalidOperationException("SetClipTransformCommand must be bound before reverting.");
+        var nextClips = CommandHelpers.SortClips(doc, doc.Clips.Where(c => c.Id != ClipId).Append(PreviousClip));
+        return doc with { Clips = nextClips };
+    }
+
+    private static double ClampFinite(double v, double min, double max, double fallback) =>
+        double.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+}
+
+public sealed record SetClipSpeedCommand(
+    Guid ClipId,
+    double Speed,
+    bool Ripple = false,
+    [property: JsonIgnore] ImmutableArray<Clip> PreviousClips = default,
+    [property: JsonIgnore] ImmutableArray<Transition> PreviousTransitions = default) : ITimelineCommand
+{
+    [JsonIgnore] public string Title => "Change clip speed";
+
+    public ITimelineCommand Bind(TimelineDocument doc) =>
+        this with { PreviousClips = doc.Clips, PreviousTransitions = doc.Transitions };
+
+    public TimelineDocument Apply(TimelineDocument doc)
+    {
+        var fps = doc.Settings.Fps;
+        var minLen = TimeCode.FromFrames(1, fps);
+        var clip = doc.Clips.FirstOrDefault(c => c.Id == ClipId)
+            ?? throw new InvalidOperationException($"Clip {ClipId} not found.");
+        var asset = doc.Assets.First(a => a.Id == clip.AssetId);
+
+        double targetSpeed = double.IsFinite(Speed) ? Math.Clamp(Speed, Clip.MinSpeed, Clip.MaxSpeed) : 1.0;
+
+        TimeCode newLength = clip.Length;
+        if (asset.Kind != MediaKind.Image)
+        {
+            var srcSpan = clip.SourceSpan;
+            if (srcSpan <= TimeCode.Zero) srcSpan = minLen;
+
+            var idealLen = TimeCode.FromFlicks((long)Math.Floor(srcSpan.Flicks / targetSpeed)).QuantizeFloor(fps);
+            newLength = TimeCode.Max(minLen, idealLen);
+
+            var availSrc = TimeCode.Max(TimeCode.Zero, asset.Duration - clip.SourceIn);
+            if (TimeCode.FromFlicks((long)Math.Round(newLength.Flicks * targetSpeed)) > availSrc)
+            {
+                double maxAllowedSpeed = Math.Max(Clip.MinSpeed, availSrc.Flicks / (double)Math.Max(1L, newLength.Flicks));
+                targetSpeed = Math.Min(targetSpeed, maxAllowedSpeed);
+            }
+        }
+
+        var fadeIn = TimeCode.Min(clip.FadeIn, newLength);
+        var fadeOut = TimeCode.Min(clip.FadeOut, newLength - fadeIn);
+
+        var updated = clip with
+        {
+            Speed = targetSpeed,
+            Length = newLength,
+            FadeIn = fadeIn,
+            FadeOut = fadeOut
+        };
+
+        var deltaLen = newLength - clip.Length;
+        var nextNeighbor = doc.Clips
+            .Where(c => c.TrackId == clip.TrackId && c.Id != clip.Id && c.TrackStart >= clip.TrackEnd)
+            .OrderBy(c => c.TrackStart)
+            .FirstOrDefault();
+
+        TimeCode downstreamShift = TimeCode.Zero;
+        if (Ripple)
+        {
+            downstreamShift = deltaLen;
+        }
+        else if (deltaLen > TimeCode.Zero && nextNeighbor is not null)
+        {
+            var overlap = (clip.TrackStart + newLength) - nextNeighbor.TrackStart;
+            if (overlap > TimeCode.Zero)
+                downstreamShift = overlap;
+        }
+
+        var nextClipsList = doc.Clips.Select(c =>
+        {
+            if (c.Id == clip.Id) return updated;
+            if (downstreamShift != TimeCode.Zero && c.TrackId == clip.TrackId && c.TrackStart >= clip.TrackEnd)
+                return c with { TrackStart = TimeCode.Max(TimeCode.Zero, c.TrackStart + downstreamShift) };
+            return c;
+        });
+
+        var nextClips = CommandHelpers.SortClips(doc, nextClipsList);
+        var nextTransitions = CommandHelpers.PruneInvalidTransitions(doc, nextClips);
+        var nextDoc = doc with { Clips = nextClips, Transitions = nextTransitions };
+        TimelineInvariants.EnsureValid(nextDoc);
+        return nextDoc;
+    }
+
+    public TimelineDocument Revert(TimelineDocument doc)
+    {
+        if (PreviousClips.IsDefault)
+            throw new InvalidOperationException("SetClipSpeedCommand must be bound before reverting.");
+        return doc with { Clips = PreviousClips, Transitions = PreviousTransitions };
     }
 }
 

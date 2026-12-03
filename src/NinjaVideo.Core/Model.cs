@@ -89,10 +89,48 @@ public sealed record Clip(
     double Gain,
     TimeCode FadeIn,
     TimeCode FadeOut,
-    bool MuteSourceAudio)
+    bool MuteSourceAudio,
+    double Scale = 1.0,
+    double OffsetX = 0.0,
+    double OffsetY = 0.0,
+    double RotationDegrees = 0.0,
+    double Opacity = 1.0,
+    bool FillFrame = false,
+    double Speed = 1.0)
 {
+    public const double MinSpeed = 0.02;
+    public const double MaxSpeed = 100.0;
+
     [JsonIgnore]
     public TimeCode TrackEnd => TrackStart + Length;
+
+    [JsonIgnore]
+    public double EffectiveSpeed =>
+        double.IsFinite(Speed) && Speed > 0.0 ? Math.Clamp(Speed, MinSpeed, MaxSpeed) : 1.0;
+
+    [JsonIgnore]
+    public TimeCode SourceSpan =>
+        Math.Abs(EffectiveSpeed - 1.0) < 1e-9
+            ? Length
+            : TimeCode.FromFlicks((long)Math.Round(Length.Flicks * EffectiveSpeed));
+
+    public TimeCode GetTailTimelineHandle(MediaAsset asset)
+    {
+        if (asset.Kind == MediaKind.Image) return TimeCode.FromSeconds(1_000_000);
+        var srcAvail = TimeCode.Max(TimeCode.Zero, asset.Duration - (SourceIn + SourceSpan));
+        return Math.Abs(EffectiveSpeed - 1.0) < 1e-9
+            ? srcAvail
+            : TimeCode.FromFlicks((long)Math.Floor(srcAvail.Flicks / EffectiveSpeed));
+    }
+
+    public TimeCode GetHeadTimelineHandle(MediaAsset asset)
+    {
+        if (asset.Kind == MediaKind.Image) return TimeCode.FromSeconds(1_000_000);
+        var srcAvail = TimeCode.Max(TimeCode.Zero, SourceIn);
+        return Math.Abs(EffectiveSpeed - 1.0) < 1e-9
+            ? srcAvail
+            : TimeCode.FromFlicks((long)Math.Floor(srcAvail.Flicks / EffectiveSpeed));
+    }
 }
 
 public sealed record Transition(

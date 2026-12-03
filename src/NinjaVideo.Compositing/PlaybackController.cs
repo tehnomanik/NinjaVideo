@@ -185,6 +185,7 @@ public sealed class PlaybackController : IDisposable
     {
         bool timerPeriodSet = TrySetWindowsTimerPeriod(true);
         long nextTickTimestamp = Stopwatch.GetTimestamp();
+        PlaybackState prevLoopState = _clock.State;
         try
         {
             while (_running)
@@ -195,11 +196,15 @@ public sealed class PlaybackController : IDisposable
                 long intervalTicks = Math.Max(1L, (long)Math.Round(tickIntervalSec * Stopwatch.Frequency));
                 double budgetMs = tickIntervalSec * 1000.0;
 
-                long tickNow = Stopwatch.GetTimestamp();
-                if (tickNow - nextTickTimestamp > intervalTicks * 2)
-                    nextTickTimestamp = tickNow;
-
                 var state = _clock.State;
+                long tickNow = Stopwatch.GetTimestamp();
+                if (state != prevLoopState ||
+                    tickNow - nextTickTimestamp > intervalTicks * 2 ||
+                    nextTickTimestamp - tickNow > intervalTicks * 2)
+                {
+                    nextTickTimestamp = tickNow;
+                }
+                prevLoopState = state;
                 var currentTime = _clock.NowTimeCode;
 
                 // Stop cleanly at timeline end if playing past end (when timeline has clips)
@@ -214,14 +219,12 @@ public sealed class PlaybackController : IDisposable
                     _hasPendingRedraw = true;
                 }
 
-                _resolver.UpdateWindowAndPrefetch(snap, currentTime, state);
+                long frameIdx = currentTime.TotalFrames(snap.Document.Settings.Fps);
+                long tickNo = _presentTickCount++;
 
                 double scale = _ladder.ResolutionScale;
                 int targetW = Math.Max(2, (int)Math.Round(BasePreviewWidth * scale));
                 int targetH = Math.Max(2, (int)Math.Round(BasePreviewHeight * scale));
-
-                long frameIdx = currentTime.TotalFrames(snap.Document.Settings.Fps);
-                long tickNo = _presentTickCount++;
 
                 bool strideSkip = state == PlaybackState.Playing && _ladder.FrameStride > 1 && (tickNo % _ladder.FrameStride) != 0;
                 bool dirty = _hasPendingRedraw ||
@@ -287,10 +290,21 @@ public sealed class PlaybackController : IDisposable
                     TelemetryUpdated?.Invoke(telemetry);
                 }
 
+                // Update decoder neighborhood & lookahead prefetch AFTER Render so current-frame misses are prioritized first
+                _resolver.UpdateWindowAndPrefetch(snap, currentTime, state);
+
                 nextTickTimestamp += intervalTicks;
-                if (state == PlaybackState.Paused && !_hasPendingRedraw && !_lastFrameHadMissOrStale)
+                if (state != PlaybackState.Playing)
                 {
-                    _presentWake.WaitOne(16);
+                    if (!_hasPendingRedraw && !_lastFrameHadMissOrStale)
+                    {
+                        _presentWake.WaitOne(16);
+                    }
+                    else
+                    {
+                        WaitUntilDeadline(nextTickTimestamp, state);
+                    }
+                    // Never carry scrub/seek deadline ahead-debt into resumed playback
                     nextTickTimestamp = Stopwatch.GetTimestamp();
                 }
                 else

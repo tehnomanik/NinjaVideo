@@ -123,16 +123,18 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
                     if (assetById.TryGetValue(right.AssetId, out var rAsset) && rAsset.Kind == MediaKind.Video)
                     {
                         keepStreams.Add(right.Id);
-                        double entrySrc = Math.Clamp(right.SourceIn.Seconds - half, 0.0, rAsset.Duration.Seconds);
+                        double rSpeed = right.EffectiveSpeed;
+                        double entrySrc = Math.Clamp(right.SourceIn.Seconds - half * rSpeed, 0.0, rAsset.Duration.Seconds);
                         transitionEntryByRightClipId ??= new Dictionary<Guid, double>();
                         transitionEntryByRightClipId[right.Id] = entrySrc;
 
                         if (state == PlaybackState.Playing && t >= tw0 - 2.0 && t < tw1)
                         {
-                            double rawSrc = right.SourceIn.Seconds + (t - right.TrackStart.Seconds);
+                            double rawSrc = right.SourceIn.Seconds + (t - right.TrackStart.Seconds) * rSpeed;
+                            double lookahead = Math.Clamp(PrefetchLookaheadSeconds * Math.Max(1.0, rSpeed), PrefetchLookaheadSeconds, 3.0);
                             double targetSrc = t < tw0
                                 ? entrySrc
-                                : Math.Clamp(rawSrc + PrefetchLookaheadSeconds, entrySrc, rAsset.Duration.Seconds);
+                                : Math.Clamp(rawSrc + lookahead, entrySrc, rAsset.Duration.Seconds);
                             var slot = GetOrCreateDecoder(right.Id, rAsset, Math.Clamp(rawSrc, entrySrc, rAsset.Duration.Seconds));
                             if (slot is not null)
                             {
@@ -219,9 +221,11 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
 
     private void PrefetchClipAt(Guid streamKey, MediaAsset asset, Clip clip, double timelineSec, long snapshotVersion)
     {
-        double rawSrc = clip.SourceIn.Seconds + (timelineSec - clip.TrackStart.Seconds);
+        double speed = clip.EffectiveSpeed;
+        double rawSrc = clip.SourceIn.Seconds + (timelineSec - clip.TrackStart.Seconds) * speed;
         double clampedSrc = Math.Clamp(rawSrc, 0.0, asset.Duration.Seconds);
-        double targetPrefetch = Math.Clamp(rawSrc + PrefetchLookaheadSeconds, 0.0, asset.Duration.Seconds);
+        double lookahead = Math.Clamp(PrefetchLookaheadSeconds * Math.Max(1.0, speed), PrefetchLookaheadSeconds, 3.0);
+        double targetPrefetch = Math.Clamp(rawSrc + lookahead, 0.0, asset.Duration.Seconds);
 
         var slot = GetOrCreateDecoder(streamKey, asset, clampedSrc);
         if (slot is not null)
@@ -246,7 +250,8 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
         string fullProxy = _cachePaths.GetProxyPath(cacheId);
         string headProxy = _cachePaths.GetHeadProxyPath(cacheId);
 
-        if (!File.Exists(fullProxy) && !File.Exists(headProxy))
+        bool hasOriginal = !string.IsNullOrWhiteSpace(asset.OriginalPath) && File.Exists(asset.OriginalPath);
+        if (!File.Exists(fullProxy) && !File.Exists(headProxy) && !hasOriginal)
             return null;
 
         DecoderSlot? created = null;
@@ -255,12 +260,14 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
             _framePool,
             () =>
             {
-                if (File.Exists(fullProxy)) return fullProxy;
+                if (File.Exists(fullProxy)) return (fullProxy, false);
                 double src = created?.LastRequestedSourceSec ?? initialSourceSec;
-                return src < 15.0 && File.Exists(headProxy) ? headProxy : null;
+                if (src < 15.0 && File.Exists(headProxy)) return (headProxy, false);
+                return File.Exists(asset.OriginalPath) ? (asset.OriginalPath, true) : (null, false);
             },
             () => _generationProvider(asset.Id),
-            asset.ColorMatrix);
+            asset.ColorMatrix,
+            directRotationDegrees: asset.RotationDegrees);
 
         created = new DecoderSlot
         {
@@ -321,6 +328,45 @@ public sealed class PreviewFrameResolver : IFrameResolver, IDisposable
             _imageCache[path] = decoded;
             return decoded;
         }
+    }
+
+    public void ReleaseAsset(Guid assetId, string? originalPath = null)
+    {
+        List<ClipDecoder>? toDispose = null;
+        SKBitmap? imageToDispose = null;
+
+        lock (_lock)
+        {
+            List<Guid>? removeKeys = null;
+            foreach (var kv in _decoders)
+            {
+                if (kv.Value.Decoder.AssetId == assetId)
+                {
+                    removeKeys ??= new List<Guid>();
+                    removeKeys.Add(kv.Key);
+                    toDispose ??= new List<ClipDecoder>();
+                    toDispose.Add(kv.Value.Decoder);
+                }
+            }
+            if (removeKeys is not null)
+            {
+                foreach (var k in removeKeys)
+                    _decoders.Remove(k);
+            }
+
+            if (!string.IsNullOrWhiteSpace(originalPath) && _imageCache.Remove(originalPath, out var bmp))
+            {
+                _imageLru.Remove(originalPath);
+                imageToDispose = bmp;
+            }
+        }
+
+        if (toDispose is not null)
+        {
+            foreach (var d in toDispose)
+                d.Dispose();
+        }
+        imageToDispose?.Dispose();
     }
 
     public void Dispose()

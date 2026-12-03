@@ -534,4 +534,175 @@ public class MediaPipelineTests : IDisposable
         Assert.Empty(exceptions);
         Assert.True(pool.LiveBytes <= pool.BudgetBytes, $"Pool live bytes ({pool.LiveBytes}) exceeded budget ({pool.BudgetBytes}).");
     }
+
+    [Fact]
+    public void CacheManager_EnumerateAndDeleteAssetCache_TracksProjectAndUnusedEntries()
+    {
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "cache_enum_appdata"));
+        var cachePaths = new MediaCachePaths(appPaths);
+        var cacheMgr = new CacheManager(cachePaths);
+
+        string fpInProj = "abc-100-1";
+        string fpUnused = "def-200-2";
+        string cidInProj = AssetFingerprint.GetCacheId(fpInProj);
+        string cidUnused = AssetFingerprint.GetCacheId(fpUnused);
+
+        Directory.CreateDirectory(cachePaths.GetAssetCacheDir(cidInProj));
+        Directory.CreateDirectory(cachePaths.GetThumbsDir(cidInProj));
+        File.WriteAllBytes(cachePaths.GetProxyPath(cidInProj), new byte[1200]);
+        File.WriteAllBytes(cachePaths.GetAudioCachePath(cidInProj), new byte[400]);
+        File.WriteAllBytes(cachePaths.GetThumbPath(cidInProj, 1), new byte[150]);
+        cacheMgr.TouchCacheAccess(cidInProj, @"C:\Videos\clip_in_project.mp4");
+
+        Directory.CreateDirectory(cachePaths.GetAssetCacheDir(cidUnused));
+        File.WriteAllBytes(cachePaths.GetHeadProxyPath(cidUnused), new byte[700]);
+        File.WriteAllBytes(cachePaths.GetWaveformPath(cidUnused), new byte[300]);
+        cacheMgr.TouchCacheAccess(cidUnused, @"C:\Old\unused_clip.mov");
+
+        var assetId = Guid.NewGuid();
+        var doc = TimelineDocument.CreateEmpty() with
+        {
+            Assets =
+            [
+                new MediaAsset(
+                    assetId, MediaKind.Video, @"C:\Videos\clip_in_project.mp4", fpInProj,
+                    TimeCode.FromSeconds(10), Rational.Fps30, 1920, 1080, 0, "bt709",
+                    AssetState.ReadyWithProxy, 100, null, true)
+            ]
+        };
+
+        var entries = cacheMgr.EnumerateCachedAssets(doc);
+        Assert.Equal(2, entries.Count);
+
+        var inProj = Assert.Single(entries, e => e.CacheId == cidInProj);
+        Assert.True(inProj.IsInCurrentProject);
+        Assert.Equal(assetId, inProj.ProjectAssetId);
+        Assert.Equal("clip_in_project.mp4", inProj.DisplayName);
+        Assert.True(inProj.HasProxy);
+        Assert.True(inProj.HasAudioCache);
+        Assert.Equal(1, inProj.ThumbCount);
+        Assert.True(inProj.TotalBytes >= 1750);
+        Assert.Equal(inProj.TotalBytes, cacheMgr.GetAssetCacheBytes(cidInProj));
+
+        var unused = Assert.Single(entries, e => e.CacheId == cidUnused);
+        Assert.False(unused.IsInCurrentProject);
+        Assert.Null(unused.ProjectAssetId);
+        Assert.Equal("unused_clip.mov", unused.DisplayName);
+        Assert.Equal(@"C:\Old\unused_clip.mov", unused.OriginalPath);
+        Assert.True(unused.HasHeadProxy);
+        Assert.True(unused.HasWaveform);
+        Assert.False(unused.HasProxy);
+
+        bool deleted = cacheMgr.DeleteAssetCache(cidInProj, out long reclaimed);
+        Assert.True(deleted);
+        Assert.True(reclaimed >= 1750);
+        Assert.Equal(0L, cacheMgr.GetAssetCacheBytes(cidInProj));
+
+        var after = cacheMgr.EnumerateCachedAssets(doc);
+        Assert.Single(after);
+        Assert.Equal(cidUnused, after[0].CacheId);
+    }
+
+    [Fact]
+    public async Task DirectMode_SkipsProxyAndAudioOnImport_AndExplicitTranscodeSwitchesToProxy()
+    {
+        var binaries = FfmpegLocator.Resolve();
+        string src = Path.Combine(_tempDir, "direct_test_2s.mp4");
+        var genRes = await SubprocessRunner.RunAsync(
+            binaries.FfmpegPath,
+            [
+                "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-y", src
+            ],
+            CancellationToken.None,
+            TimeSpan.FromSeconds(25));
+        Assert.Equal(0, genRes.ExitCode);
+
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "direct_mode_appdata"));
+        using var service = new MediaImportService(appPaths, binaries: binaries)
+        {
+            DirectMode = true,
+            AutoExtractAudio = false
+        };
+        using var session = new ProjectSession(appPaths);
+
+        int genBumpCount = 0;
+        service.DecoderGenerationBumped += (_, _) => Interlocked.Increment(ref genBumpCount);
+
+        service.ImportFiles([src], session);
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            var cur = session.Document.Assets.FirstOrDefault();
+            if (cur is not null && !string.IsNullOrEmpty(cur.Fingerprint))
+            {
+                string c = AssetFingerprint.GetCacheId(cur.Fingerprint);
+                if (File.Exists(service.CachePaths.GetThumbPath(c, 1)))
+                    break;
+            }
+            await Task.Delay(50);
+        }
+        await Task.Delay(200);
+
+        Assert.Single(session.Document.Assets);
+        var asset = session.Document.Assets[0];
+        Assert.Equal(AssetState.Ready, asset.State);
+
+        string cid = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        Assert.False(File.Exists(service.CachePaths.GetProxyPath(cid)));
+        Assert.False(File.Exists(service.CachePaths.GetHeadProxyPath(cid)));
+        Assert.False(File.Exists(service.CachePaths.GetAudioCachePath(cid)));
+        Assert.False(File.Exists(service.CachePaths.GetWaveformPath(cid)));
+        Assert.True(File.Exists(service.CachePaths.GetThumbPath(cid, 1)));
+
+        // Direct ClipDecoder downscales 1920x1080 to preview <= 960x540 cleanly
+        using var pool = new GlobalFramePool();
+        using (var directDec = new ClipDecoder(asset.Id, pool, () => (asset.OriginalPath, true), () => service.GetDecoderGeneration(asset.Id)))
+        {
+            PinnedFrameBuffer? frame = null;
+            var decDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < decDeadline)
+            {
+                frame = directDec.TryGetFrame(0.2, allowStale: true, out bool isStale);
+                if (frame is not null && !isStale) break;
+                frame?.Release();
+                frame = null;
+                directDec.Request(0.2, 1, isPrefetch: false);
+                await Task.Delay(30);
+            }
+            Assert.NotNull(frame);
+            Assert.Equal(960, frame!.Width);
+            Assert.Equal(540, frame.Height);
+            frame.Release();
+        }
+
+        // Now explicitly trigger Audio Extract + Video Proxy Transcode on the same asset
+        Assert.True(service.QueueAudioExtractForAsset(asset, session));
+        Assert.True(service.QueueVideoProxyForAsset(asset, session));
+
+        var trDeadline = DateTime.UtcNow.AddSeconds(40);
+        while (DateTime.UtcNow < trDeadline)
+        {
+            var cur = session.Document.Assets[0];
+            if (cur.State == AssetState.ReadyWithProxy &&
+                File.Exists(service.CachePaths.GetProxyPath(cid)) &&
+                File.Exists(service.CachePaths.GetAudioCachePath(cid)) &&
+                File.Exists(service.CachePaths.GetWaveformPath(cid)))
+            {
+                break;
+            }
+            await Task.Delay(50);
+        }
+
+        Assert.Equal(AssetState.ReadyWithProxy, session.Document.Assets[0].State);
+        Assert.True(genBumpCount >= 1);
+        Assert.True(File.Exists(service.CachePaths.GetProxyPath(cid)));
+        Assert.True(File.Exists(service.CachePaths.GetAudioCachePath(cid)));
+        Assert.True(File.Exists(service.CachePaths.GetWaveformPath(cid)));
+    }
 }

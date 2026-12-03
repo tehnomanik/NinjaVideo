@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Media.Imaging;
@@ -22,6 +23,99 @@ public enum BinSortField
     Name,
     Duration,
     Kind
+}
+
+public enum BinViewMode
+{
+    Tiles,
+    List,
+    Cache
+}
+
+public sealed partial class CachedBinItemViewModel : ObservableObject
+{
+    public CachedBinItemViewModel(
+        CachedAssetEntry entry,
+        MediaKind? projectKind,
+        string? fingerprint,
+        string formattedSize)
+    {
+        CacheId = entry.CacheId;
+        DisplayName = entry.DisplayName;
+        OriginalPath = entry.OriginalPath;
+        TotalBytes = entry.TotalBytes;
+        FormattedSize = formattedSize;
+        IsInCurrentProject = entry.IsInCurrentProject;
+        ProjectAssetId = entry.ProjectAssetId;
+        Fingerprint = fingerprint;
+        LastAccessUtc = entry.LastAccessUtc;
+
+        var artifacts = new List<string>(5);
+        if (entry.HasProxy) artifacts.Add("Proxy");
+        else if (entry.HasHeadProxy) artifacts.Add("Head proxy");
+        if (entry.HasAudioCache) artifacts.Add("Audio");
+        if (entry.HasWaveform) artifacts.Add("Waveform");
+        if (entry.ThumbCount > 0) artifacts.Add($"{entry.ThumbCount} thumb(s)");
+        ArtifactsSummary = artifacts.Count > 0 ? string.Join(", ", artifacts) : "Cache files";
+
+        InferredKind = projectKind ?? (entry.HasProxy || entry.HasHeadProxy || entry.ThumbCount > 0
+            ? MediaKind.Video
+            : (entry.HasAudioCache || entry.HasWaveform ? MediaKind.Audio : MediaKind.Video));
+
+        (BadgeText, BadgeColorHex) = projectKind switch
+        {
+            MediaKind.Audio => ("AUD", "#2E614E"),
+            MediaKind.Image => ("IMG", "#5B4378"),
+            MediaKind.Video => ("VID", "#2B4C7E"),
+            _ when entry.HasProxy || entry.HasHeadProxy || entry.ThumbCount > 0 => ("VID", "#2B4C7E"),
+            _ when entry.HasAudioCache || entry.HasWaveform => ("AUD", "#2E614E"),
+            _ => ("CACHE", "#554C3A")
+        };
+
+        CanAddToTimeline = entry.ProjectAssetId.HasValue ||
+                           (!string.IsNullOrWhiteSpace(entry.OriginalPath) && File.Exists(entry.OriginalPath));
+
+        AddTooltip = entry.ProjectAssetId.HasValue
+            ? "Add to timeline at playhead (or drag onto timeline)"
+            : CanAddToTimeline
+                ? "Import using existing cache & add to timeline (or drag onto timeline)"
+                : string.IsNullOrWhiteSpace(entry.OriginalPath)
+                    ? "Legacy cache has no recorded source file path — import the video file normally"
+                    : $"Original file not found: {entry.OriginalPath}";
+
+        StatusText = entry.IsInCurrentProject ? "In project" : (CanAddToTimeline ? "Cached" : "Missing file");
+        StatusColorHex = entry.IsInCurrentProject ? "#2E6F4E" : (CanAddToTimeline ? "#2C586E" : "#6E5A28");
+        DetailsLine = $"{FormattedSize} • {ArtifactsSummary}";
+
+        string accessLocal = entry.LastAccessUtc == DateTime.MinValue
+            ? "Unknown"
+            : entry.LastAccessUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        string pathLine = string.IsNullOrWhiteSpace(entry.OriginalPath) ? "(legacy cache — path not recorded)" : entry.OriginalPath;
+        TooltipText = $"{pathLine}\nCache ID: {entry.CacheId}\nSize: {FormattedSize}\nFiles: {ArtifactsSummary}\nLast accessed: {accessLocal}";
+    }
+
+    public string CacheId { get; }
+    public string DisplayName { get; }
+    public string? OriginalPath { get; }
+    public long TotalBytes { get; }
+    public string FormattedSize { get; }
+    public bool IsInCurrentProject { get; }
+    public Guid? ProjectAssetId { get; }
+    public string? Fingerprint { get; }
+    public DateTime LastAccessUtc { get; }
+    public MediaKind InferredKind { get; }
+    public bool CanAddToTimeline { get; }
+    public string AddTooltip { get; }
+    public string ArtifactsSummary { get; }
+    public string BadgeText { get; }
+    public string BadgeColorHex { get; }
+    public string StatusText { get; }
+    public string StatusColorHex { get; }
+    public string DetailsLine { get; }
+    public string TooltipText { get; }
+
+    [ObservableProperty]
+    private bool _isClearing;
 }
 
 public sealed partial class TrackHeaderViewModel : ObservableObject
@@ -69,7 +163,7 @@ public sealed partial class TrackHeaderViewModel : ObservableObject
 
 public sealed partial class MediaBinItemViewModel : ObservableObject
 {
-    public MediaBinItemViewModel(PendingImportItem pending)
+    public MediaBinItemViewModel(PendingImportItem pending, bool isDetailsView = false)
     {
         Asset = new MediaAsset(
             pending.Id, pending.Kind, pending.OriginalPath, string.Empty,
@@ -78,14 +172,40 @@ public sealed partial class MediaBinItemViewModel : ObservableObject
         Thumbnail = null;
         FileName = Path.GetFileName(pending.OriginalPath);
         DurationText = pending.State == AssetState.Quarantined ? "Error" : "--:--:--:--";
+        DetailedDurationText = DurationText;
         DetailsText = pending.Kind.ToString();
         StatusText = pending.State == AssetState.Quarantined ? "Quarantined" : "Probing...";
         StatusColorHex = pending.State == AssetState.Quarantined ? "#8C2D2D" : "#6E5A28";
+        KindDisplayName = pending.Kind.ToString();
+        (KindBadge, KindBadgeColorHex) = GetKindBadge(pending.Kind);
+        ResolutionText = "—";
+        FpsText = pending.Kind == MediaKind.Image ? "Still" : "—";
+        AudioText = pending.Kind == MediaKind.Image ? "None" : "Pending";
+        ColorText = "—";
+        FileSizeText = TryGetFileSizeText(pending.OriginalPath);
+        TimelineUseCount = 0;
+        TimelineUseText = "Not in timeline";
+        CompactDetailsLine = $"{DurationText} • {KindDisplayName} • {FileSizeText}";
+        CacheBytes = 0;
+        IsProxyActive = false;
+        HasAudioCache = false;
+        CacheSizeText = string.Empty;
+        CacheChipText = string.Empty;
+        CacheTooltipText = "No disk cache";
         ErrorTooltip = pending.ErrorSummary;
         IsReadyToInsert = false;
+        _isDetailsView = isDetailsView;
     }
 
-    public MediaBinItemViewModel(MediaAsset asset, Rational projectFps, Bitmap? thumbnail)
+    public MediaBinItemViewModel(
+        MediaAsset asset,
+        Rational projectFps,
+        Bitmap? thumbnail,
+        int timelineUseCount = 0,
+        bool isDetailsView = false,
+        long cacheBytes = 0,
+        bool isProxyActive = false,
+        bool hasAudioCache = false)
     {
         Asset = asset;
         Thumbnail = thumbnail;
@@ -93,6 +213,10 @@ public sealed partial class MediaBinItemViewModel : ObservableObject
         DurationText = asset.Kind == MediaKind.Image
             ? "Image"
             : asset.Duration.ToTimecodeString(projectFps);
+
+        DetailedDurationText = asset.Kind == MediaKind.Image
+            ? "4.0 s default still"
+            : $"{DurationText} ({Math.Max(0, asset.Duration.TotalFrames(projectFps))} frames)";
 
         DetailsText = asset.Kind switch
         {
@@ -104,9 +228,9 @@ public sealed partial class MediaBinItemViewModel : ObservableObject
         StatusText = asset.State switch
         {
             AssetState.Probing => "Probing...",
-            AssetState.Ready => asset.Kind == MediaKind.Video ? "Proxy queued" : "Ready",
-            AssetState.Transcoding => $"Transcoding {asset.ProxyProgressPercent}%",
-            AssetState.ReadyWithProxy => "Ready",
+            AssetState.Ready => asset.Kind == MediaKind.Video ? (isProxyActive ? "Proxy queued" : "Direct") : "Ready",
+            AssetState.Transcoding => $"Proxy {asset.ProxyProgressPercent}%",
+            AssetState.ReadyWithProxy => "Proxy Ready",
             AssetState.Failed => "Missing",
             AssetState.Quarantined => "Quarantined",
             _ => asset.State.ToString()
@@ -115,28 +239,145 @@ public sealed partial class MediaBinItemViewModel : ObservableObject
         StatusColorHex = asset.State switch
         {
             AssetState.ReadyWithProxy => "#2E6F4E",
-            AssetState.Ready => asset.Kind == MediaKind.Video ? "#3C5778" : "#2E6F4E",
+            AssetState.Ready => asset.Kind == MediaKind.Video ? (isProxyActive ? "#3C5778" : "#2C586E") : "#2E6F4E",
             AssetState.Transcoding or AssetState.Probing => "#6E5A28",
             AssetState.Quarantined or AssetState.Failed => "#8C2D2D",
             _ => "#3A404D"
         };
 
+        KindDisplayName = asset.Kind.ToString();
+        (KindBadge, KindBadgeColorHex) = GetKindBadge(asset.Kind);
+        ResolutionText = asset.Width > 0 && asset.Height > 0
+            ? (asset.RotationDegrees != 0 ? $"{asset.Width}×{asset.Height} ({asset.RotationDegrees}°)" : $"{asset.Width}×{asset.Height}")
+            : (asset.Kind == MediaKind.Audio ? "Audio only" : "—");
+        FpsText = asset.Kind == MediaKind.Image
+            ? "Still"
+            : asset.SourceFps.Num > 0 ? $"{asset.SourceFps.ToDouble():0.##} fps" : "—";
+        AudioText = asset.Kind == MediaKind.Image
+            ? "None"
+            : (asset.HasAudio ? "Included" : "No audio");
+        ColorText = BuildColorSummary(asset);
+        FileSizeText = TryGetFileSizeText(asset.OriginalPath);
+        TimelineUseCount = timelineUseCount;
+        TimelineUseText = timelineUseCount switch
+        {
+            0 => "Not in timeline",
+            1 => "Used in 1 clip",
+            _ => $"Used in {timelineUseCount} clips"
+        };
+
+        CompactDetailsLine = asset.Kind switch
+        {
+            MediaKind.Audio => $"{DurationText} • {AudioText} • {FileSizeText}",
+            MediaKind.Image => $"{ResolutionText} • Still • {FileSizeText}",
+            _ => $"{DurationText} • {ResolutionText} • {FpsText} • {FileSizeText}"
+        };
+
+        CacheBytes = Math.Max(0L, cacheBytes);
+        IsProxyActive = isProxyActive;
+        HasAudioCache = hasAudioCache;
+        CacheSizeText = CacheBytes > 0 ? FormatByteCount(CacheBytes) : string.Empty;
+        CacheChipText = CacheBytes > 0 ? $"Cached {CacheSizeText}" : string.Empty;
+        CacheTooltipText = CacheBytes > 0
+            ? $"Cached on disk ({CacheSizeText}) — right-click for cache options"
+            : "No disk cache (playing directly from source)";
+
         ErrorTooltip = asset.ErrorSummary;
         IsReadyToInsert = asset.State is AssetState.Ready or AssetState.ReadyWithProxy or AssetState.Transcoding;
+        _isDetailsView = isDetailsView;
     }
 
     public MediaAsset Asset { get; }
     public Guid AssetId => Asset.Id;
+    public bool IsProxyActive { get; }
+    public bool HasAudioCache { get; }
     public string FileName { get; }
+    public string OriginalPath => Asset.OriginalPath;
     public string DurationText { get; }
+    public string DetailedDurationText { get; }
     public string DetailsText { get; }
+    public string CompactDetailsLine { get; }
+    public string KindDisplayName { get; }
+    public string KindBadge { get; }
+    public string KindBadgeColorHex { get; }
+    public string ResolutionText { get; }
+    public string FpsText { get; }
+    public string AudioText { get; }
+    public string ColorText { get; }
+    public string ColorAndSizeText => $"{ColorText} • {FileSizeText}";
+    public string FileSizeText { get; }
+    public int TimelineUseCount { get; }
+    public string TimelineUseText { get; }
     public string StatusText { get; }
     public string StatusColorHex { get; }
     public string? ErrorTooltip { get; }
+    public bool HasError => !string.IsNullOrWhiteSpace(ErrorTooltip);
     public bool IsReadyToInsert { get; }
+    public bool HasThumbnail => Thumbnail is not null;
+    public long CacheBytes { get; }
+    public bool IsCached => CacheBytes > 0;
+    public string CacheSizeText { get; }
+    public string CacheChipText { get; }
+    public string CacheTooltipText { get; }
+    public string CacheId => string.IsNullOrWhiteSpace(Asset.Fingerprint)
+        ? string.Empty
+        : AssetFingerprint.GetCacheId(Asset.Fingerprint);
+    public string RemoveTooltip => TimelineUseCount > 0
+        ? $"Used in {TimelineUseCount} timeline clip(s) — right-click to remove all"
+        : "Remove from Media Bin (Del)";
 
     [ObservableProperty]
     private Bitmap? _thumbnail;
+
+    [ObservableProperty]
+    private bool _isDetailsView;
+
+    partial void OnThumbnailChanged(Bitmap? value) => OnPropertyChanged(nameof(HasThumbnail));
+
+    private static (string Badge, string ColorHex) GetKindBadge(MediaKind kind) => kind switch
+    {
+        MediaKind.Audio => ("AUD", "#2E614E"),
+        MediaKind.Image => ("IMG", "#5B4378"),
+        _ => ("VID", "#2B4C7E")
+    };
+
+    private static string BuildColorSummary(MediaAsset asset)
+    {
+        if (asset.Kind == MediaKind.Audio) return "—";
+        string matrix = string.IsNullOrWhiteSpace(asset.ColorMatrix) ? "bt709" : asset.ColorMatrix;
+        if (!string.IsNullOrWhiteSpace(asset.ColorPrimaries) &&
+            !string.Equals(asset.ColorPrimaries, matrix, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{matrix} / {asset.ColorPrimaries}";
+        }
+        return matrix;
+    }
+
+    private static string TryGetFileSizeText(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return "—";
+            return FormatByteCount(new FileInfo(path).Length);
+        }
+        catch
+        {
+            return "—";
+        }
+    }
+
+    private static string FormatByteCount(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double v = Math.Max(0L, bytes);
+        int u = 0;
+        while (v >= 1024.0 && u < units.Length - 1)
+        {
+            v /= 1024.0;
+            u++;
+        }
+        return u == 0 ? $"{bytes} B" : $"{v:0.#} {units[u]}";
+    }
 }
 
 public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEditHost
@@ -145,8 +386,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     private readonly CrashRecoveryService _crashRecovery;
     private readonly MediaImportService _mediaService;
     private PlaybackController? _playback;
+    private Action<Guid, string?, string?>? _releaseAssetHandles;
     private readonly ConcurrentDictionary<string, Bitmap?> _thumbCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _thumbLoading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _cacheBytesById = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _audioCachePresentById = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(Guid? TrackId, TimeCode? DropTime)>> _pendingAutoInserts = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<CachedAssetEntry> _lastCachedEntries = Array.Empty<CachedAssetEntry>();
+    private int _lastDocumentAssetCount;
 
     private CrashRecoveryInfo? _pendingRecovery;
     private IReadOnlyList<MissingOrChangedAsset> _missingAssets = Array.Empty<MissingOrChangedAsset>();
@@ -186,6 +433,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     private bool _isSnapEnabled = true;
 
     [ObservableProperty]
+    private bool _isPreviewSnapEnabled = true;
+
+    [ObservableProperty]
     private bool _isPlaying;
 
     [ObservableProperty]
@@ -199,6 +449,29 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
     [ObservableProperty]
     private BinSortField _selectedSortField = BinSortField.Name;
+
+    [ObservableProperty]
+    private BinViewMode _binView = BinViewMode.Tiles;
+
+    [ObservableProperty]
+    private bool _filterCachedOnly;
+
+    [ObservableProperty]
+    private bool _isDirectMode;
+
+    [ObservableProperty]
+    private bool _autoExtractAudio = true;
+
+    public bool IsBinThumbnailView => BinView == BinViewMode.Tiles;
+
+    public bool IsBinDetailsView
+    {
+        get => BinView == BinViewMode.List;
+        set => BinView = value ? BinViewMode.List : BinViewMode.Tiles;
+    }
+
+    public bool IsBinCacheView => BinView == BinViewMode.Cache;
+    public bool IsBinMediaView => BinView != BinViewMode.Cache;
 
     [ObservableProperty]
     private string _statusMessage = "Ready";
@@ -270,6 +543,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
     public ObservableCollection<TrackHeaderViewModel> TrackHeaders { get; } = new();
     public ObservableCollection<MediaBinItemViewModel> MediaBinItems { get; } = new();
+    public ObservableCollection<CachedBinItemViewModel> CachedMediaItems { get; } = new();
     public TimelineMediaCache TimelineMediaCache { get; }
     public ITimelineEditHost TimelineEditHost => this;
 
@@ -295,9 +569,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             RecoverySummary = $"Recovered unsaved state from {pendingRecovery.TimestampUtc.ToLocalTime():HH:mm:ss} ({pendingRecovery.ExceptionSummary})";
         }
 
+        _mediaService.DirectMode = _isDirectMode;
+        _mediaService.AutoExtractAudio = _autoExtractAudio;
         _mediaService.SetTimelineRelevanceSelector(ComputeTimelineRelevanceOrder);
         _mediaService.Notification += msg => Dispatcher.UIThread.Post(() => ShowToast(msg));
-        _mediaService.PendingImportsChanged += () => Dispatcher.UIThread.Post(RefreshMediaBin);
+        _mediaService.PendingImportsChanged += () => Dispatcher.UIThread.Post(() =>
+        {
+            foreach (var q in _mediaService.PendingImports)
+            {
+                if (q.State == AssetState.Quarantined)
+                    _pendingAutoInserts.Remove(q.OriginalPath);
+            }
+            RefreshMediaBin();
+        });
         _mediaService.DecoderGenerationBumped += (_, _) => _playback?.NotifySnapshotChanged();
         _mediaService.JobFarm.JobCompleted += job => Dispatcher.UIThread.Post(() =>
         {
@@ -324,13 +608,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             Dispatcher.UIThread.Post(() => StatusMessage = $"Autosaved ({DateTime.Now:HH:mm:ss})");
 
         RebuildTrackHeaders();
+        _lastDocumentAssetCount = Document.Assets.Length;
         RefreshMediaBin();
         RefreshCacheUsageAsync();
     }
 
-    public void AttachPlayback(PlaybackController playback)
+    public void AttachPlayback(PlaybackController playback, Action<Guid, string?, string?>? releaseAssetHandles = null)
     {
         _playback = playback;
+        _releaseAssetHandles = releaseAssetHandles;
         _playback.SetMasterVolume((float)MasterVolume);
         _playback.Seek(Playhead);
         _playback.FrameReady += _ =>
@@ -378,6 +664,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
     public bool HasBinItems => MediaBinItems.Count > 0;
     public bool IsBinEmpty => MediaBinItems.Count == 0 && string.IsNullOrWhiteSpace(BinSearchText);
+    public bool ShowMediaBinList => IsBinMediaView && MediaBinItems.Count > 0;
+    public bool ShowBinEmptyState => IsBinMediaView && MediaBinItems.Count == 0;
+    public string BinEmptyTitle => !string.IsNullOrWhiteSpace(BinSearchText)
+        ? "No matching media"
+        : (FilterCachedOnly ? "No cached media in bin" : "No media imported");
+    public string BinEmptySubtitle => !string.IsNullOrWhiteSpace(BinSearchText)
+        ? "Try clearing the search query."
+        : (FilterCachedOnly
+            ? "No imported media has disk cache files yet. Turn off Cached filter to view all media."
+            : "Drop video, audio, or image files here or press Ctrl+I.");
+    public bool HasCachedItems => CachedMediaItems.Count > 0;
+    public bool ShowCacheList => IsBinCacheView && CachedMediaItems.Count > 0;
+    public bool ShowCacheEmptyState => IsBinCacheView && CachedMediaItems.Count == 0;
+    public string CachedTabHeaderCount => CachedMediaItems.Count > 0 ? $"Cache ({CachedMediaItems.Count})" : "Cache";
+    public bool HasUnusedCachedItems => CachedMediaItems.Any(c => !c.IsInCurrentProject);
     public bool HasTimelineClips => Document.Clips.Length > 0;
     public string PlayheadTimecode => Playhead.ToTimecodeString(Document.Settings.Fps);
     public string PlayheadFramesText => $"Frame {Playhead.TotalFrames(Document.Settings.Fps)}";
@@ -408,11 +709,59 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
     }
 
     partial void OnColdStartMsChanged(double value) => OnPropertyChanged(nameof(ColdStartText));
-    partial void OnBinSearchTextChanged(string value) => RefreshMediaBin();
+    partial void OnBinSearchTextChanged(string value)
+    {
+        RefreshMediaBin();
+        RebuildCachedMediaItemsView();
+    }
+
     partial void OnSelectedSortFieldChanged(BinSortField value) => RefreshMediaBin();
+
+    partial void OnBinViewChanged(BinViewMode value)
+    {
+        OnPropertyChanged(nameof(IsBinThumbnailView));
+        OnPropertyChanged(nameof(IsBinDetailsView));
+        OnPropertyChanged(nameof(IsBinCacheView));
+        OnPropertyChanged(nameof(IsBinMediaView));
+        OnPropertyChanged(nameof(ShowMediaBinList));
+        OnPropertyChanged(nameof(ShowBinEmptyState));
+        OnPropertyChanged(nameof(ShowCacheList));
+        OnPropertyChanged(nameof(ShowCacheEmptyState));
+
+        bool isDetails = value == BinViewMode.List;
+        foreach (var item in MediaBinItems)
+            item.IsDetailsView = isDetails;
+
+        if (value == BinViewMode.Cache)
+            RefreshCacheUsageAsync();
+    }
+
+    partial void OnFilterCachedOnlyChanged(bool value)
+    {
+        RefreshMediaBin();
+        if (value)
+            RefreshCacheUsageAsync();
+    }
+
+    partial void OnIsDirectModeChanged(bool value)
+    {
+        _mediaService.DirectMode = value;
+        StatusMessage = value
+            ? "Direct Mode enabled — video imports skip proxy transcoding"
+            : "Auto Video Proxy enabled — video imports queue background proxies";
+    }
+
+    partial void OnAutoExtractAudioChanged(bool value)
+    {
+        _mediaService.AutoExtractAudio = value;
+        StatusMessage = value
+            ? "Audio Extract enabled — new imports extract PCM audio & waveforms"
+            : "Audio Extract disabled — new imports stay zero-cache (trimmed on export)";
+    }
 
     private bool _updatingInspectorFromDocument;
     private bool _gainDragActive;
+    private bool _transformDragActive;
     private Guid? _resizingTrackId;
 
     partial void OnSelectedClipIdChanged(Guid? value)
@@ -439,9 +788,34 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         _playback?.NotifySnapshotChanged();
         RebuildTrackHeaders();
         RefreshMediaBin();
+        if (HasMissingAssets)
+            RefreshRelinkBanner();
         NotifyCalculatedProperties();
         NotifyInspectorChanged();
         OnPropertyChanged(nameof(HasTimelineClips));
+
+        if (Document.Assets.Length != _lastDocumentAssetCount)
+        {
+            _lastDocumentAssetCount = Document.Assets.Length;
+            RefreshCacheUsageAsync();
+        }
+
+        if (_pendingAutoInserts.Count > 0)
+        {
+            foreach (var asset in Document.Assets)
+            {
+                if (_pendingAutoInserts.Remove(asset.OriginalPath, out var requests))
+                {
+                    foreach (var (trackId, dropTime) in requests)
+                    {
+                        if (trackId.HasValue && dropTime.HasValue)
+                            InsertAssetAt(asset.Id, trackId.Value, dropTime.Value);
+                        else
+                            InsertAssetAtPlayhead(asset.Id);
+                    }
+                }
+            }
+        }
     }
 
     private void OnSessionPreviewUpdated()
@@ -515,6 +889,277 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             if (tr is null) return "None";
             return $"{tr.Type} ({tr.Duration.TotalFrames(Document.Settings.Fps)} f)";
         }
+    }
+
+    public bool HasSelectedVideoClip => SelectedClip is { } c
+        && Document.Tracks.FirstOrDefault(t => t.Id == c.TrackId)?.Kind == TrackKind.Video;
+
+    public bool HasNonDefaultSelectedClipTransform => SelectedClip is { } c && (
+        c.FillFrame ||
+        Math.Abs(c.Scale - 1.0) >= 1e-4 ||
+        Math.Abs(c.OffsetX) >= 1e-3 ||
+        Math.Abs(c.OffsetY) >= 1e-3 ||
+        Math.Abs(c.RotationDegrees) >= 1e-3 ||
+        Math.Abs(c.Opacity - 1.0) >= 1e-4);
+
+    public bool IsSelectedClipFitMode => SelectedClip is { } c && !c.FillFrame;
+    public bool IsSelectedClipFillMode => SelectedClip is { } c && c.FillFrame;
+
+    public double TransformOffsetXRange => Math.Max(480.0, Document.Settings.Width);
+    public double TransformOffsetXRangeNeg => -TransformOffsetXRange;
+    public double TransformOffsetYRange => Math.Max(480.0, Document.Settings.Height);
+    public double TransformOffsetYRangeNeg => -TransformOffsetYRange;
+
+    public double SelectedClipScalePercent
+    {
+        get => SelectedClip is { } c ? Math.Round(c.Scale * 100.0, 1) : 100.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clampedScale = Math.Clamp(value / 100.0, 0.1, 4.0);
+            if (Math.Abs(clampedScale - clip.Scale) < 0.0005) return;
+            ApplyOrPreviewClipTransform(clip, clampedScale, clip.OffsetX, clip.OffsetY, clip.RotationDegrees, clip.Opacity, clip.FillFrame);
+        }
+    }
+
+    public string SelectedClipScaleText => $"{SelectedClipScalePercent:0}%";
+
+    public double SelectedClipOffsetX
+    {
+        get => SelectedClip?.OffsetX ?? 0.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clamped = Math.Round(Math.Clamp(value, TransformOffsetXRangeNeg, TransformOffsetXRange), 1);
+            if (Math.Abs(clamped - clip.OffsetX) < 0.05) return;
+            ApplyOrPreviewClipTransform(clip, clip.Scale, clamped, clip.OffsetY, clip.RotationDegrees, clip.Opacity, clip.FillFrame);
+        }
+    }
+
+    public double SelectedClipOffsetY
+    {
+        get => SelectedClip?.OffsetY ?? 0.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clamped = Math.Round(Math.Clamp(value, TransformOffsetYRangeNeg, TransformOffsetYRange), 1);
+            if (Math.Abs(clamped - clip.OffsetY) < 0.05) return;
+            ApplyOrPreviewClipTransform(clip, clip.Scale, clip.OffsetX, clamped, clip.RotationDegrees, clip.Opacity, clip.FillFrame);
+        }
+    }
+
+    public double SelectedClipRotationDegrees
+    {
+        get => SelectedClip?.RotationDegrees ?? 0.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clamped = Math.Round(Math.Clamp(value, -180.0, 180.0), 1);
+            if (Math.Abs(clamped - clip.RotationDegrees) < 0.05) return;
+            ApplyOrPreviewClipTransform(clip, clip.Scale, clip.OffsetX, clip.OffsetY, clamped, clip.Opacity, clip.FillFrame);
+        }
+    }
+
+    public double SelectedClipOpacityPercent
+    {
+        get => SelectedClip is { } c ? Math.Round(c.Opacity * 100.0, 1) : 100.0;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip) return;
+            if (IsTrackLocked(clip.TrackId)) return;
+            double clamped = Math.Clamp(value / 100.0, 0.0, 1.0);
+            if (Math.Abs(clamped - clip.Opacity) < 0.001) return;
+            ApplyOrPreviewClipTransform(clip, clip.Scale, clip.OffsetX, clip.OffsetY, clip.RotationDegrees, clamped, clip.FillFrame);
+        }
+    }
+
+    private void ApplyOrPreviewClipTransform(
+        Clip clip,
+        double scale,
+        double offsetX,
+        double offsetY,
+        double rotationDegrees,
+        double opacity,
+        bool fillFrame)
+    {
+        var cmd = new SetClipTransformCommand(clip.Id, scale, offsetX, offsetY, rotationDegrees, opacity, fillFrame);
+        if (_transformDragActive && _session.Commands.IsInTransaction)
+            _session.PreviewInTransaction(cmd);
+        else
+            _session.Commands.Execute(cmd);
+    }
+
+    [RelayCommand]
+    private void SetSelectedClipFillMode(string? fillText)
+    {
+        if (SelectedClip is not { } clip || IsTrackLocked(clip.TrackId)) return;
+        bool fill = string.Equals(fillText, "true", StringComparison.OrdinalIgnoreCase);
+        if (clip.FillFrame == fill) return;
+        _session.Commands.Execute(new SetClipTransformCommand(clip.Id, clip.Scale, clip.OffsetX, clip.OffsetY, clip.RotationDegrees, clip.Opacity, fill));
+        StatusMessage = fill ? "Clip set to Fill / Crop to frame" : "Clip set to Fit (letterbox)";
+    }
+
+    [RelayCommand]
+    private void SetSelectedClipRotationPreset(string? degText)
+    {
+        if (SelectedClip is not { } clip || IsTrackLocked(clip.TrackId)) return;
+        if (double.TryParse(degText, NumberStyles.Float, CultureInfo.InvariantCulture, out double deg))
+        {
+            double clamped = Math.Clamp(deg, -180.0, 180.0);
+            if (Math.Abs(clamped - clip.RotationDegrees) < 0.05) return;
+            _session.Commands.Execute(new SetClipTransformCommand(clip.Id, clip.Scale, clip.OffsetX, clip.OffsetY, clamped, clip.Opacity, clip.FillFrame));
+        }
+    }
+
+    [RelayCommand]
+    private void ResetSelectedClipTransform()
+    {
+        if (SelectedClip is { } clip)
+            ResetClipTransform(clip.Id);
+    }
+
+    public void ToggleClipFillFrame(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        bool nextFill = !clip.FillFrame;
+        _session.Commands.Execute(new SetClipTransformCommand(clip.Id, clip.Scale, clip.OffsetX, clip.OffsetY, clip.RotationDegrees, clip.Opacity, nextFill));
+        StatusMessage = nextFill ? "Clip set to Fill / Crop to frame" : "Clip set to Fit (letterbox)";
+    }
+
+    public void ResetClipTransform(Guid clipId)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        _session.Commands.Execute(new SetClipTransformCommand(clip.Id, 1.0, 0.0, 0.0, 0.0, 1.0, false));
+        StatusMessage = "Reset clip transform";
+    }
+
+    public bool HasSelectedRetimeableClip => SelectedClip is { } c
+        && Document.Assets.FirstOrDefault(a => a.Id == c.AssetId)?.Kind != MediaKind.Image;
+
+    public bool HasNonDefaultSelectedClipSpeed => SelectedClip is { } c
+        && Math.Abs(c.EffectiveSpeed - 1.0) >= 1e-4;
+
+    public decimal? SelectedClipSpeed
+    {
+        get => SelectedClip is { } c ? Math.Round((decimal)c.EffectiveSpeed, 3) : 1m;
+        set
+        {
+            if (_updatingInspectorFromDocument || SelectedClip is not { } clip || value is null) return;
+            SetClipSpeed(clip.Id, (double)value.Value);
+        }
+    }
+
+    public string SelectedClipSpeedText => SelectedClip is { } c
+        ? $"{c.EffectiveSpeed:0.##}×"
+        : "1×";
+
+    [RelayCommand]
+    private void SetSelectedClipSpeedPreset(string? speedText)
+    {
+        if (SelectedClip is not { } clip) return;
+        if (double.TryParse(speedText, NumberStyles.Float, CultureInfo.InvariantCulture, out double speed))
+            SetClipSpeed(clip.Id, speed);
+    }
+
+    [RelayCommand]
+    private void ResetSelectedClipSpeed()
+    {
+        if (SelectedClip is { } clip)
+            SetClipSpeed(clip.Id, 1.0);
+    }
+
+    public void SetClipSpeed(Guid clipId, double speed)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == clip.AssetId);
+        if (asset is null || asset.Kind == MediaKind.Image) return;
+
+        double clamped = Math.Round(Math.Clamp(speed, Clip.MinSpeed, Clip.MaxSpeed), 4);
+        if (Math.Abs(clamped - clip.EffectiveSpeed) < 1e-4) return;
+
+        try
+        {
+            _session.Commands.Execute(new SetClipSpeedCommand(clip.Id, clamped, Ripple: IsRippleMode));
+            var updated = Document.Clips.FirstOrDefault(c => c.Id == clip.Id);
+            double actual = updated?.EffectiveSpeed ?? clamped;
+            StatusMessage = Math.Abs(actual - 1.0) < 1e-4
+                ? "Clip speed reset to 1×"
+                : $"Clip speed set to {actual:0.##}× ({updated?.Length.ToTimecodeString(Document.Settings.Fps)})";
+        }
+        catch (InvalidOperationException ex)
+        {
+            ShowToast(ex.Message);
+            NotifyInspectorChanged();
+        }
+    }
+
+    public bool SelectedClipHasAudioControls => SelectedClip is { } c
+        && Document.Assets.FirstOrDefault(a => a.Id == c.AssetId)?.Kind != MediaKind.Image;
+
+    public bool HasSelectedClipFadeIn => SelectedClip is { } c && c.FadeIn > TimeCode.Zero;
+    public bool HasSelectedClipFadeOut => SelectedClip is { } c && c.FadeOut > TimeCode.Zero;
+    public string SelectedClipFadeInSecondsText => SelectedClip is { } c ? $"{c.FadeIn.Seconds:0.00} s" : "0.00 s";
+    public string SelectedClipFadeOutSecondsText => SelectedClip is { } c ? $"{c.FadeOut.Seconds:0.00} s" : "0.00 s";
+
+    public void SetClipFadeInSeconds(Guid clipId, double seconds)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        var fps = Document.Settings.Fps;
+        var raw = TimeCode.FromSeconds(Math.Max(0.0, seconds)).QuantizeToFrameGrid(fps);
+        var clamped = TimeCode.Clamp(raw, TimeCode.Zero, clip.Length - clip.FadeOut);
+        if (clamped == clip.FadeIn) return;
+        _session.Commands.Execute(new SetClipPropsCommand(clip.Id, clip.Gain, clamped, clip.FadeOut, clip.MuteSourceAudio));
+        StatusMessage = clamped > TimeCode.Zero ? $"Fade in set to {clamped.Seconds:0.00} s" : "Fade in cleared";
+    }
+
+    public void SetClipFadeOutSeconds(Guid clipId, double seconds)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        var fps = Document.Settings.Fps;
+        var raw = TimeCode.FromSeconds(Math.Max(0.0, seconds)).QuantizeToFrameGrid(fps);
+        var clamped = TimeCode.Clamp(raw, TimeCode.Zero, clip.Length - clip.FadeIn);
+        if (clamped == clip.FadeOut) return;
+        _session.Commands.Execute(new SetClipPropsCommand(clip.Id, clip.Gain, clip.FadeIn, clamped, clip.MuteSourceAudio));
+        StatusMessage = clamped > TimeCode.Zero ? $"Fade out set to {clamped.Seconds:0.00} s" : "Fade out cleared";
+    }
+
+    [RelayCommand]
+    private void ApplySelectedClipFadeInPreset(string? secondsText)
+    {
+        if (SelectedClip is not { } clip) return;
+        if (double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out double sec))
+            SetClipFadeInSeconds(clip.Id, sec);
+    }
+
+    [RelayCommand]
+    private void ApplySelectedClipFadeOutPreset(string? secondsText)
+    {
+        if (SelectedClip is not { } clip) return;
+        if (double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out double sec))
+            SetClipFadeOutSeconds(clip.Id, sec);
+    }
+
+    [RelayCommand]
+    private void ToggleSelectedClipFadeIn()
+    {
+        if (SelectedClip is not { } clip) return;
+        SetClipFadeInSeconds(clip.Id, clip.FadeIn > TimeCode.Zero ? 0.0 : 1.0);
+    }
+
+    [RelayCommand]
+    private void ToggleSelectedClipFadeOut()
+    {
+        if (SelectedClip is not { } clip) return;
+        SetClipFadeOutSeconds(clip.Id, clip.FadeOut > TimeCode.Zero ? 0.0 : 1.0);
     }
 
     public double SelectedClipGain
@@ -677,7 +1322,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             if (dur == tr.Duration) return;
             try
             {
-                _session.Commands.Execute(new SetTransitionCommand(tr.Id, tr.Type, dur, tr.Easing));
+                var track = Document.Tracks.FirstOrDefault(t => t.Id == tr.TrackId);
+                var left = Document.Clips.FirstOrDefault(c => c.Id == tr.LeftClipId);
+                var right = Document.Clips.FirstOrDefault(c => c.Id == tr.RightClipId);
+                var cmd = (track is not null && left is not null && right is not null)
+                    ? TransitionHandles.BuildSetTransitionWithAutoHandles(Document, track, left, right, tr.Id, tr.Type, dur, tr.Easing)
+                    : new SetTransitionCommand(tr.Id, tr.Type, dur, tr.Easing);
+
+                _session.Commands.Execute(cmd);
                 StatusMessage = $"Transition duration: {frames} frames";
             }
             catch (InvalidOperationException ex)
@@ -708,8 +1360,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             var left = Document.Clips.FirstOrDefault(c => c.Id == tr.LeftClipId);
             var right = Document.Clips.FirstOrDefault(c => c.Id == tr.RightClipId);
             if (left is null || right is null) return string.Empty;
-            long maxFrames = TransitionHandles.ComputeMaxFrames(Document, left, right);
-            return $"Max {maxFrames} frames (by handles)";
+            long handleFrames = TransitionHandles.ComputeMaxFrames(Document, left, right);
+            long maxFrames = TransitionHandles.ComputeMaxAutoHandleFrames(Document, left, right);
+            return maxFrames > handleFrames
+                ? $"Max {maxFrames} frames ({handleFrames}f handles)"
+                : $"Max {handleFrames} frames (by handles)";
         }
     }
 
@@ -734,6 +1389,29 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             OnPropertyChanged(nameof(SelectedClipGain));
             OnPropertyChanged(nameof(SelectedClipFadeInFrames));
             OnPropertyChanged(nameof(SelectedClipFadeOutFrames));
+            OnPropertyChanged(nameof(SelectedClipFadeInSecondsText));
+            OnPropertyChanged(nameof(SelectedClipFadeOutSecondsText));
+            OnPropertyChanged(nameof(HasSelectedClipFadeIn));
+            OnPropertyChanged(nameof(HasSelectedClipFadeOut));
+            OnPropertyChanged(nameof(SelectedClipHasAudioControls));
+            OnPropertyChanged(nameof(HasSelectedRetimeableClip));
+            OnPropertyChanged(nameof(HasNonDefaultSelectedClipSpeed));
+            OnPropertyChanged(nameof(SelectedClipSpeed));
+            OnPropertyChanged(nameof(SelectedClipSpeedText));
+            OnPropertyChanged(nameof(HasSelectedVideoClip));
+            OnPropertyChanged(nameof(HasNonDefaultSelectedClipTransform));
+            OnPropertyChanged(nameof(IsSelectedClipFitMode));
+            OnPropertyChanged(nameof(IsSelectedClipFillMode));
+            OnPropertyChanged(nameof(TransformOffsetXRange));
+            OnPropertyChanged(nameof(TransformOffsetXRangeNeg));
+            OnPropertyChanged(nameof(TransformOffsetYRange));
+            OnPropertyChanged(nameof(TransformOffsetYRangeNeg));
+            OnPropertyChanged(nameof(SelectedClipScalePercent));
+            OnPropertyChanged(nameof(SelectedClipScaleText));
+            OnPropertyChanged(nameof(SelectedClipOffsetX));
+            OnPropertyChanged(nameof(SelectedClipOffsetY));
+            OnPropertyChanged(nameof(SelectedClipRotationDegrees));
+            OnPropertyChanged(nameof(SelectedClipOpacityPercent));
             OnPropertyChanged(nameof(SelectedClipMuteSourceAudio));
             OnPropertyChanged(nameof(CanDetachSelectedClipAudio));
             OnPropertyChanged(nameof(CanNormalizeSelectedClipAudio));
@@ -764,6 +1442,45 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         _gainDragActive = false;
         if (_session.Commands.IsInTransaction)
             _session.CommitTransaction();
+    }
+
+    public void BeginClipTransformDrag()
+    {
+        if (SelectedClip is not { } clip || IsTrackLocked(clip.TrackId)) return;
+        if (_session.Commands.IsInTransaction) return;
+        _transformDragActive = true;
+        _session.BeginTransaction("Adjust clip transform");
+    }
+
+    public void CommitClipTransformDrag()
+    {
+        if (!_transformDragActive) return;
+        _transformDragActive = false;
+        if (_session.Commands.IsInTransaction)
+            _session.CommitTransaction();
+    }
+
+    public void PreviewClipTransformFromOverlay(
+        Guid clipId,
+        double scale,
+        double offsetX,
+        double offsetY,
+        double rotationDegrees)
+    {
+        var clip = Document.Clips.FirstOrDefault(c => c.Id == clipId);
+        if (clip is null || IsTrackLocked(clip.TrackId)) return;
+        var cmd = new SetClipTransformCommand(
+            clip.Id,
+            scale,
+            offsetX,
+            offsetY,
+            rotationDegrees,
+            clip.Opacity,
+            clip.FillFrame);
+        if (_transformDragActive && _session.Commands.IsInTransaction)
+            _session.PreviewInTransaction(cmd);
+        else
+            _session.Commands.Execute(cmd);
     }
 
     public void BeginTrackResize(Guid trackId)
@@ -805,8 +1522,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         if (clip is null) return;
         _session.PreviewInTransaction(new SetClipPropsCommand(clipId, clip.Gain, fadeIn, fadeOut, clip.MuteSourceAudio));
     }
-    void ITimelineEditHost.PreviewSetTransition(Guid transitionId, TransitionType type, TimeCode duration) =>
-        _session.PreviewInTransaction(new SetTransitionCommand(transitionId, type, duration));
+    void ITimelineEditHost.PreviewSetTransition(Guid transitionId, TransitionType type, TimeCode duration)
+    {
+        var baseDoc = _session.TransactionBaseDocument ?? Document;
+        var tr = baseDoc.Transitions.FirstOrDefault(t => t.Id == transitionId);
+        if (tr is null)
+        {
+            _session.PreviewInTransaction(new SetTransitionCommand(transitionId, type, duration));
+            return;
+        }
+
+        var track = baseDoc.Tracks.FirstOrDefault(t => t.Id == tr.TrackId);
+        var left = baseDoc.Clips.FirstOrDefault(c => c.Id == tr.LeftClipId);
+        var right = baseDoc.Clips.FirstOrDefault(c => c.Id == tr.RightClipId);
+        var cmd = (track is not null && left is not null && right is not null)
+            ? TransitionHandles.BuildSetTransitionWithAutoHandles(baseDoc, track, left, right, tr.Id, type, duration, tr.Easing)
+            : new SetTransitionCommand(tr.Id, type, duration, tr.Easing);
+        _session.PreviewInTransaction(cmd);
+    }
     bool ITimelineEditHost.TryAddTransitionOnCut(Guid leftClipId, Guid rightClipId, TransitionType type) =>
         TryAddOrSwitchTransitionOnCut(leftClipId, rightClipId, type);
     void ITimelineEditHost.NotifyStatusHint(string message) => StatusMessage = message;
@@ -896,31 +1629,51 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             _ => query.OrderBy(a => Path.GetFileName(a.OriginalPath), StringComparer.OrdinalIgnoreCase)
         };
 
+        var useCounts = new Dictionary<Guid, int>();
+        foreach (var c in Document.Clips)
+        {
+            useCounts[c.AssetId] = useCounts.GetValueOrDefault(c.AssetId) + 1;
+        }
+
         MediaBinItems.Clear();
         foreach (var asset in query)
         {
             string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+            _cacheBytesById.TryGetValue(cacheId, out long cachedBytes);
+            if (FilterCachedOnly && cachedBytes <= 0)
+                continue;
+
             _thumbCache.TryGetValue(cacheId, out var bmp);
             if (bmp is null && asset.Kind != MediaKind.Audio)
             {
                 TryQueueThumbBitmapLoad(cacheId);
             }
-            MediaBinItems.Add(new MediaBinItemViewModel(asset, fps, bmp));
+            useCounts.TryGetValue(asset.Id, out int useCount);
+            bool proxyActive = _mediaService.IsVideoProxyActive(asset.Id);
+            _audioCachePresentById.TryGetValue(cacheId, out bool hasAudioCache);
+            MediaBinItems.Add(new MediaBinItemViewModel(asset, fps, bmp, useCount, IsBinDetailsView, cachedBytes, proxyActive, hasAudioCache));
         }
 
         // Also surface probing/quarantined items without polluting TimelineDocument
-        foreach (var pending in _mediaService.PendingImports)
+        if (!FilterCachedOnly)
         {
-            if (!string.IsNullOrWhiteSpace(BinSearchText) &&
-                !Path.GetFileName(pending.OriginalPath).Contains(BinSearchText.Trim(), StringComparison.OrdinalIgnoreCase))
+            foreach (var pending in _mediaService.PendingImports)
             {
-                continue;
+                if (!string.IsNullOrWhiteSpace(BinSearchText) &&
+                    !Path.GetFileName(pending.OriginalPath).Contains(BinSearchText.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                MediaBinItems.Add(new MediaBinItemViewModel(pending, IsBinDetailsView));
             }
-            MediaBinItems.Add(new MediaBinItemViewModel(pending));
         }
 
         OnPropertyChanged(nameof(HasBinItems));
         OnPropertyChanged(nameof(IsBinEmpty));
+        OnPropertyChanged(nameof(ShowMediaBinList));
+        OnPropertyChanged(nameof(ShowBinEmptyState));
+        OnPropertyChanged(nameof(BinEmptyTitle));
+        OnPropertyChanged(nameof(BinEmptySubtitle));
     }
 
     private void TryQueueThumbBitmapLoad(string cacheId)
@@ -972,14 +1725,87 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         OnPropertyChanged(nameof(FirstMissingAsset));
     }
 
-    private void RefreshCacheUsageAsync()
+    public void RefreshCacheUsageAsync()
     {
+        var docSnapshot = Document;
         _ = Task.Run(() =>
         {
-            long bytes = _mediaService.CacheManager.ComputeTotalCacheBytes();
+            var entries = _mediaService.CacheManager.EnumerateCachedAssets(docSnapshot);
+            long bytes = 0;
+            var liveIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool binSizesChanged = false;
+
+            foreach (var entry in entries)
+            {
+                bytes += entry.TotalBytes;
+                liveIds.Add(entry.CacheId);
+                if (!_audioCachePresentById.TryGetValue(entry.CacheId, out bool prevAud) || prevAud != entry.HasAudioCache)
+                {
+                    _audioCachePresentById[entry.CacheId] = entry.HasAudioCache;
+                    binSizesChanged = true;
+                }
+                if (!_cacheBytesById.TryGetValue(entry.CacheId, out long prev) || prev != entry.TotalBytes)
+                {
+                    _cacheBytesById[entry.CacheId] = entry.TotalBytes;
+                    binSizesChanged = true;
+                }
+            }
+
+            foreach (var existingKey in _cacheBytesById.Keys.ToArray())
+            {
+                if (!liveIds.Contains(existingKey) && _cacheBytesById.TryRemove(existingKey, out long oldVal) && oldVal > 0)
+                    binSizesChanged = true;
+            }
+            foreach (var audKey in _audioCachePresentById.Keys.ToArray())
+            {
+                if (!liveIds.Contains(audKey) && _audioCachePresentById.TryRemove(audKey, out bool hadAud) && hadAud)
+                    binSizesChanged = true;
+            }
+
             string text = FormatBytes(bytes);
-            Dispatcher.UIThread.Post(() => CacheUsageText = text);
+            Dispatcher.UIThread.Post(() =>
+            {
+                _lastCachedEntries = entries;
+                CacheUsageText = text;
+                RebuildCachedMediaItemsView();
+                if (binSizesChanged)
+                    RefreshMediaBin();
+            });
         });
+    }
+
+    private void RebuildCachedMediaItemsView()
+    {
+        var entries = _lastCachedEntries;
+        string term = BinSearchText?.Trim() ?? string.Empty;
+        var docAssetsById = Document.Assets.ToDictionary(a => a.Id);
+
+        CachedMediaItems.Clear();
+        foreach (var entry in entries)
+        {
+            if (!string.IsNullOrEmpty(term) &&
+                !entry.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase) &&
+                (entry.OriginalPath is null || !entry.OriginalPath.Contains(term, StringComparison.OrdinalIgnoreCase)) &&
+                !entry.CacheId.Contains(term, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            MediaAsset? asset = entry.ProjectAssetId.HasValue && docAssetsById.TryGetValue(entry.ProjectAssetId.Value, out var a)
+                ? a
+                : null;
+            CachedMediaItems.Add(new CachedBinItemViewModel(
+                entry,
+                asset?.Kind,
+                asset?.Fingerprint,
+                FormatBytes(entry.TotalBytes)));
+        }
+
+        OnPropertyChanged(nameof(HasCachedItems));
+        OnPropertyChanged(nameof(ShowCacheList));
+        OnPropertyChanged(nameof(ShowCacheEmptyState));
+        OnPropertyChanged(nameof(CachedTabHeaderCount));
+        OnPropertyChanged(nameof(HasUnusedCachedItems));
     }
 
     public void ImportFiles(IEnumerable<string> paths)
@@ -987,9 +1813,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         var list = paths.Where(File.Exists).ToList();
         if (list.Count == 0) return;
 
-        _mediaService.ImportFiles(list, _session);
-        StatusMessage = $"Importing {list.Count} file(s)...";
+        _mediaService.ImportFiles(list, _session, directModeOverride: IsDirectMode, autoExtractAudioOverride: AutoExtractAudio);
+        StatusMessage = IsDirectMode
+            ? $"Importing {list.Count} file(s) in Direct mode..."
+            : $"Importing {list.Count} file(s)...";
         ShowToast($"Queued {list.Count} media file(s)");
+    }
+
+    public void TranscodeMediaBinItem(MediaBinItemViewModel item)
+    {
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == item.AssetId);
+        if (asset is null) return;
+        if (asset.Kind != MediaKind.Video) return;
+
+        if (_mediaService.QueueVideoProxyForAsset(asset, _session))
+        {
+            RefreshMediaBin();
+            StatusMessage = $"Queued video proxy transcode for {item.FileName}";
+            ShowToast($"Transcoding '{item.FileName}' in background");
+        }
+        else
+        {
+            ShowToast($"Proxy already ready or transcoding for '{item.FileName}'");
+        }
+    }
+
+    public void ExtractAudioMediaBinItem(MediaBinItemViewModel item)
+    {
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == item.AssetId);
+        if (asset is null) return;
+        if (!asset.HasAudio || asset.Kind == MediaKind.Image) return;
+
+        if (_mediaService.QueueAudioExtractForAsset(asset, _session))
+        {
+            StatusMessage = $"Extracting audio & waveform for {item.FileName}...";
+            ShowToast($"Extracting audio cache for '{item.FileName}'");
+        }
     }
 
     public void InsertAssetAtPlayhead(Guid assetId)
@@ -1003,11 +1862,80 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         }
 
         var preferredTrack = asset.Kind == MediaKind.Audio
-            ? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio)
-            : Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video);
+            ? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio && !t.Locked)
+                ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio)
+            : Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video && !t.Locked)
+                ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video);
         if (preferredTrack is null) return;
 
         InsertAssetAt(assetId, preferredTrack.Id, Playhead);
+    }
+
+    public void AddCachedItemToTimeline(CachedBinItemViewModel item, Guid? targetTrackId = null, TimeCode? dropTime = null)
+    {
+        if (item.ProjectAssetId is { } assetId && Document.Assets.Any(a => a.Id == assetId))
+        {
+            if (targetTrackId.HasValue && dropTime.HasValue)
+                InsertAssetAt(assetId, targetTrackId.Value, dropTime.Value);
+            else
+                InsertAssetAtPlayhead(assetId);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(item.OriginalPath))
+        {
+            ShowToast("Legacy cache has no recorded source path — import the video file normally");
+            return;
+        }
+
+        ImportPathAndInsertAt(item.OriginalPath, targetTrackId, dropTime);
+    }
+
+    public void ImportPathAndInsertAt(string path, Guid? targetTrackId = null, TimeCode? dropTime = null)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string fullPath = Path.GetFullPath(path);
+
+        var existing = Document.Assets.FirstOrDefault(a =>
+            string.Equals(a.OriginalPath, fullPath, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            if (targetTrackId.HasValue && dropTime.HasValue)
+                InsertAssetAt(existing.Id, targetTrackId.Value, dropTime.Value);
+            else
+                InsertAssetAtPlayhead(existing.Id);
+            return;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            ShowToast($"Original file not found: {Path.GetFileName(fullPath)}");
+            return;
+        }
+
+        if (!_pendingAutoInserts.TryGetValue(fullPath, out var requests))
+        {
+            requests = new List<(Guid?, TimeCode?)>(1);
+            _pendingAutoInserts[fullPath] = requests;
+        }
+        requests.Add((targetTrackId, dropTime));
+
+        foreach (var q in _mediaService.PendingImports.Where(p =>
+                     p.State == AssetState.Quarantined &&
+                     string.Equals(p.OriginalPath, fullPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            _mediaService.DismissPendingImport(q.Id);
+        }
+
+        bool alreadyProbing = _mediaService.PendingImports.Any(p =>
+            p.State != AssetState.Quarantined &&
+            string.Equals(p.OriginalPath, fullPath, StringComparison.OrdinalIgnoreCase));
+
+        if (!alreadyProbing)
+        {
+            _mediaService.ImportFiles([fullPath], _session);
+            StatusMessage = $"Adding cached media {Path.GetFileName(fullPath)}...";
+        }
     }
 
     public void InsertAssetAt(Guid assetId, Guid targetTrackId, TimeCode timelineTime)
@@ -1021,17 +1949,35 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
         }
 
         var track = Document.Tracks.FirstOrDefault(t => t.Id == targetTrackId);
+        if (track is not null && track.Locked)
+        {
+            bool wrongKind = (asset.Kind == MediaKind.Audio && track.Kind != TrackKind.Audio) ||
+                             (asset.Kind is MediaKind.Video or MediaKind.Image && track.Kind != TrackKind.Video);
+            if (!wrongKind)
+            {
+                ShowToast($"Track '{track.Name}' is locked");
+                return;
+            }
+        }
+
         if (asset.Kind == MediaKind.Audio && (track is null || track.Kind != TrackKind.Audio))
         {
-            // Audio dropped on a video track auto-routes to an audio track (per 05-timeline-ui)
-            track = Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio);
+            // Audio dropped on a video track auto-routes to an unlocked audio track (per 05-timeline-ui)
+            track = Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio && !t.Locked)
+                ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio);
         }
         else if (asset.Kind is MediaKind.Video or MediaKind.Image && (track is null || track.Kind != TrackKind.Video))
         {
-            track = Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video);
+            track = Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video && !t.Locked)
+                ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video);
         }
 
         if (track is null) return;
+        if (track.Locked)
+        {
+            ShowToast($"Track '{track.Name}' is locked");
+            return;
+        }
 
         var fps = Document.Settings.Fps;
         var length = asset.Kind == MediaKind.Image
@@ -1055,6 +2001,51 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
         _session.Commands.Execute(new AddClipCommand(clip));
         StatusMessage = $"Added {Path.GetFileName(asset.OriginalPath)} to {track.Name}";
+    }
+
+    public bool RemoveMediaBinItem(MediaBinItemViewModel item, bool removeFromTimelineToo = false)
+    {
+        if (_session.Commands.IsInTransaction) return false;
+
+        var asset = Document.Assets.FirstOrDefault(a => a.Id == item.AssetId);
+        if (asset is null)
+        {
+            _mediaService.DismissPendingImport(item.AssetId);
+            RefreshMediaBin();
+            StatusMessage = $"Removed {item.FileName} from Media Bin";
+            return true;
+        }
+
+        var usingClips = Document.Clips.Where(c => c.AssetId == item.AssetId).ToList();
+        if (usingClips.Count > 0)
+        {
+            if (!removeFromTimelineToo)
+            {
+                ShowToast($"'{item.FileName}' is used in {usingClips.Count} timeline clip(s) — right-click → Remove from Bin & Timeline");
+                return false;
+            }
+
+            if (usingClips.Any(c => IsTrackLocked(c.TrackId)))
+            {
+                ShowToast("Unlock track(s) using this clip before removing");
+                return false;
+            }
+
+            var cmds = new List<ITimelineCommand>(usingClips.Count + 1);
+            foreach (var c in usingClips)
+                cmds.Add(new DeleteClipCommand(c.Id, Ripple: false));
+            cmds.Add(new RemoveAssetCommand(item.AssetId));
+
+            _session.Commands.Execute(new CompositeCommand($"Remove {item.FileName} from bin & timeline", [.. cmds]));
+            RefreshRelinkBanner();
+            StatusMessage = $"Removed {item.FileName} and {usingClips.Count} timeline clip(s)";
+            return true;
+        }
+
+        _session.Commands.Execute(new RemoveAssetCommand(item.AssetId));
+        RefreshRelinkBanner();
+        StatusMessage = $"Removed {item.FileName} from Media Bin";
+        return true;
     }
 
     public async Task<bool> RelinkAssetAsync(Guid assetId, string candidatePath)
@@ -1215,9 +2206,73 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             Dispatcher.UIThread.Post(() =>
             {
                 CacheUsageText = FormatBytes(remaining);
+                RefreshCacheUsageAsync();
                 ShowToast(report.DeletedFolders > 0
                     ? $"Cleaned {report.DeletedFolders} cache(s), reclaimed {FormatBytes(report.ReclaimedBytes)}"
                     : "No unused caches to clean");
+            });
+        });
+    }
+
+    public void ClearCacheById(string cacheId, Guid? projectAssetId = null, string? originalPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(cacheId)) return;
+
+        var asset = projectAssetId.HasValue
+            ? Document.Assets.FirstOrDefault(a => a.Id == projectAssetId.Value)
+            : Document.Assets.FirstOrDefault(a =>
+                !string.IsNullOrWhiteSpace(a.Fingerprint) &&
+                string.Equals(AssetFingerprint.GetCacheId(a.Fingerprint), cacheId, StringComparison.OrdinalIgnoreCase));
+
+        if (_playback?.State == PlaybackState.Playing)
+        {
+            _playback.Pause();
+            IsPlaying = false;
+        }
+
+        if (asset is not null)
+        {
+            TimelineMediaCache.InvalidateAsset(asset.Fingerprint);
+            _releaseAssetHandles?.Invoke(asset.Id, asset.Fingerprint, asset.OriginalPath);
+        }
+        else
+        {
+            _releaseAssetHandles?.Invoke(projectAssetId ?? Guid.Empty, null, originalPath);
+        }
+
+        _thumbCache.TryRemove(cacheId, out _);
+
+        foreach (var cachedItem in CachedMediaItems.Where(c => string.Equals(c.CacheId, cacheId, StringComparison.OrdinalIgnoreCase)))
+            cachedItem.IsClearing = true;
+
+        _ = Task.Run(() =>
+        {
+            bool deleted = _mediaService.CacheManager.DeleteAssetCache(cacheId, out long reclaimedBytes);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (deleted)
+                {
+                    _cacheBytesById.TryRemove(cacheId, out _);
+                    _audioCachePresentById.TryRemove(cacheId, out _);
+                    if (asset is not null && asset.State == AssetState.ReadyWithProxy)
+                    {
+                        _session.UpdateAssetRuntime(asset.Id, a => a with
+                        {
+                            State = AssetState.Ready,
+                            ProxyProgressPercent = 0
+                        });
+                    }
+                }
+
+                _playback?.NotifySnapshotChanged();
+                if (_playback?.State == PlaybackState.Paused)
+                    _playback.Seek(Playhead);
+
+                RefreshMediaBin();
+                RefreshCacheUsageAsync();
+                ShowToast(deleted
+                    ? $"Cleared cache ({FormatBytes(reclaimedBytes)})"
+                    : "Could not clear all cache files (some files are still in use)");
             });
         });
     }
@@ -1365,7 +2420,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
             var fps = Document.Settings.Fps;
             long defaultFrames = Math.Max(2, (long)Math.Round(fps.ToDouble() * 0.5));
             var tr = new Transition(Guid.NewGuid(), track.Id, left.Id, right.Id, type, TimeCode.FromFrames(defaultFrames, fps));
-            _session.Commands.Execute(new AddTransitionCommand(tr));
+            var cmd = TransitionHandles.BuildAddTransitionWithAutoHandles(Document, track, left, right, tr);
+            _session.Commands.Execute(cmd);
             SelectedTransitionId = tr.Id;
             SelectedClipId = null;
             StatusMessage = $"Added {type} transition ({defaultFrames} frames)";
@@ -1492,9 +2548,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, ITimelineEdi
 
     public void CancelUiTransactionIfActive()
     {
-        if (_gainDragActive || _resizingTrackId is not null)
+        if (_gainDragActive || _transformDragActive || _resizingTrackId is not null)
         {
             _gainDragActive = false;
+            _transformDragActive = false;
             _resizingTrackId = null;
             _session.CancelTransaction();
         }

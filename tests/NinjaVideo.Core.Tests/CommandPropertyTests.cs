@@ -475,6 +475,144 @@ public class CommandPropertyTests
         var reloadedTr = Assert.Single(reloaded.Transitions);
         Assert.Equal(TransitionType.WipeDown, reloadedTr.Type);
         Assert.Equal(TransitionEasing.Smoothstep, reloadedTr.Easing);
+
+        // SetClipTransformCommand apply, undo, redo, and round-trip serialization
+        stack.Execute(new SetClipTransformCommand(c1, Scale: 1.75, OffsetX: -120.5, OffsetY: 85.0, RotationDegrees: 90.0, Opacity: 0.65, FillFrame: true));
+        var tClip = stack.Document.Clips.First(c => c.Id == c1);
+        Assert.Equal(1.75, tClip.Scale, 3);
+        Assert.Equal(-120.5, tClip.OffsetX, 3);
+        Assert.Equal(85.0, tClip.OffsetY, 3);
+        Assert.Equal(90.0, tClip.RotationDegrees, 3);
+        Assert.Equal(0.65, tClip.Opacity, 3);
+        Assert.True(tClip.FillFrame);
+
+        stack.Undo();
+        var revertedClip = stack.Document.Clips.First(c => c.Id == c1);
+        Assert.Equal(1.0, revertedClip.Scale, 3);
+        Assert.Equal(0.0, revertedClip.OffsetX, 3);
+        Assert.Equal(1.0, revertedClip.Opacity, 3);
+        Assert.False(revertedClip.FillFrame);
+
+        stack.Redo();
+        byte[] jsonWithTransform = ProjectSerializer.SerializeToUtf8Bytes(stack.Document);
+        var reloadedWithTransform = ProjectSerializer.DeserializeFromUtf8Bytes(jsonWithTransform);
+        var rtClip = reloadedWithTransform.Clips.First(c => c.Id == c1);
+        Assert.Equal(1.75, rtClip.Scale, 3);
+        Assert.Equal(-120.5, rtClip.OffsetX, 3);
+        Assert.Equal(85.0, rtClip.OffsetY, 3);
+        Assert.Equal(90.0, rtClip.RotationDegrees, 3);
+        Assert.Equal(0.65, rtClip.Opacity, 3);
+        Assert.True(rtClip.FillFrame);
+    }
+
+    [Fact]
+    public void AutoHandleTransition_ImageThenUntrimmedVideo_AndTwoUntrimmedVideos_SucceedAndUndoCleanly()
+    {
+        var baseDoc = CreateSeededDocument();
+        var stack = new CommandStack(baseDoc);
+        var fps = stack.Document.Settings.Fps;
+        var track = stack.Document.Tracks.First(t => t.Kind == TrackKind.Video);
+        var vAsset = stack.Document.Assets.First(a => a.Kind == MediaKind.Video);
+        var imgAsset = stack.Document.Assets.First(a => a.Kind == MediaKind.Image);
+
+        // Scenario 1: Image (infinite handles) followed by full untrimmed Video (SourceIn = 0)
+        var imgId = Guid.NewGuid();
+        var vid1Id = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            imgId, imgAsset.Id, track.Id, TimeCode.Zero, TimeCode.FromFrames(120, fps),
+            TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+        stack.Execute(new AddClipCommand(new Clip(
+            vid1Id, vAsset.Id, track.Id, TimeCode.Zero, vAsset.Duration,
+            TimeCode.FromFrames(120, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        var preImgVidDoc = stack.Document;
+        var tr1 = new Transition(Guid.NewGuid(), track.Id, imgId, vid1Id, TransitionType.CrossFade, TimeCode.FromFrames(15, fps));
+        var cmd1 = TransitionHandles.BuildAddTransitionWithAutoHandles(
+            stack.Document,
+            track,
+            stack.Document.Clips.First(c => c.Id == imgId),
+            stack.Document.Clips.First(c => c.Id == vid1Id),
+            tr1);
+        stack.Execute(cmd1);
+
+        var updatedVid1 = stack.Document.Clips.First(c => c.Id == vid1Id);
+        Assert.Equal(TimeCode.FromFrames(8, fps), updatedVid1.SourceIn);
+        Assert.Equal(TimeCode.FromFrames(120, fps), updatedVid1.TrackStart); // remains flush against image
+        Assert.Single(stack.Document.Transitions);
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        // Single undo restores both the auto-trimmed handle and removes the transition
+        stack.Undo();
+        Assert.Equal(preImgVidDoc, stack.Document);
+        stack.Redo();
+        Assert.Single(stack.Document.Transitions);
+
+        // Scenario 2: Add a second full untrimmed Video after vid1 and transition vid1 -> vid2 (missing both tail and head handles)
+        var vid2Id = Guid.NewGuid();
+        var vid1CurrentEnd = stack.Document.Clips.First(c => c.Id == vid1Id).TrackEnd;
+        stack.Execute(new AddClipCommand(new Clip(
+            vid2Id, vAsset.Id, track.Id, TimeCode.Zero, vAsset.Duration,
+            vid1CurrentEnd, 1.0, TimeCode.Zero, TimeCode.Zero, false)));
+
+        var tr2 = new Transition(Guid.NewGuid(), track.Id, vid1Id, vid2Id, TransitionType.WipeLeft, TimeCode.FromFrames(15, fps));
+        var cmd2 = TransitionHandles.BuildAddTransitionWithAutoHandles(
+            stack.Document,
+            track,
+            stack.Document.Clips.First(c => c.Id == vid1Id),
+            stack.Document.Clips.First(c => c.Id == vid2Id),
+            tr2);
+        stack.Execute(cmd2);
+
+        var v1After = stack.Document.Clips.First(c => c.Id == vid1Id);
+        var v2After = stack.Document.Clips.First(c => c.Id == vid2Id);
+        Assert.Equal(v1After.TrackEnd, v2After.TrackStart);
+        Assert.True(vAsset.Duration - (v1After.SourceIn + v1After.Length) >= TimeCode.FromFrames(8, fps));
+        Assert.Equal(TimeCode.FromFrames(8, fps), v2After.SourceIn);
+        Assert.Equal(2, stack.Document.Transitions.Length);
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        // Scenario 3: Expanding transition beyond 16 frames (e.g. 15f -> 60f) auto-trims additional handles and preserves tr2
+        long maxAutoImgVid = TransitionHandles.ComputeMaxAutoHandleFrames(
+            stack.Document,
+            stack.Document.Clips.First(c => c.Id == imgId),
+            v1After);
+        Assert.True(maxAutoImgVid >= 120, $"Expected expandable max >= 120 frames, got {maxAutoImgVid}");
+
+        var preExpandDoc = stack.Document;
+        var expandCmd = TransitionHandles.BuildSetTransitionWithAutoHandles(
+            stack.Document,
+            track,
+            stack.Document.Clips.First(c => c.Id == imgId),
+            v1After,
+            tr1.Id,
+            TransitionType.CrossFade,
+            TimeCode.FromFrames(60, fps),
+            TransitionEasing.Smoothstep);
+        stack.Execute(expandCmd);
+
+        Assert.Equal(TimeCode.FromFrames(60, fps), stack.Document.Transitions.First(t => t.Id == tr1.Id).Duration);
+        Assert.Equal(TimeCode.FromFrames(30, fps), stack.Document.Clips.First(c => c.Id == vid1Id).SourceIn);
+        Assert.Equal(2, stack.Document.Transitions.Length); // tr2 remains intact!
+        Assert.Empty(TimelineInvariants.Validate(stack.Document));
+
+        stack.Undo();
+        Assert.Equal(preExpandDoc, stack.Document);
+
+        // Scenario 4: Transaction preview resize against TransactionBaseDocument avoids cumulative trim drift
+        stack.BeginTransaction("Resize transition");
+        var txBase = stack.TransactionBaseDocument!;
+        stack.PreviewInTransaction(TransitionHandles.BuildSetTransitionWithAutoHandles(
+            txBase, track, txBase.Clips.First(c => c.Id == imgId), txBase.Clips.First(c => c.Id == vid1Id),
+            tr1.Id, TransitionType.CrossFade, TimeCode.FromFrames(48, fps), TransitionEasing.Linear));
+        stack.PreviewInTransaction(TransitionHandles.BuildSetTransitionWithAutoHandles(
+            txBase, track, txBase.Clips.First(c => c.Id == imgId), txBase.Clips.First(c => c.Id == vid1Id),
+            tr1.Id, TransitionType.CrossFade, TimeCode.FromFrames(30, fps), TransitionEasing.Linear));
+        stack.CommitTransaction();
+
+        Assert.Equal(TimeCode.FromFrames(30, fps), stack.Document.Transitions.First(t => t.Id == tr1.Id).Duration);
+        Assert.Equal(TimeCode.FromFrames(15, fps), stack.Document.Clips.First(c => c.Id == vid1Id).SourceIn);
+        stack.Undo();
+        Assert.Equal(preExpandDoc, stack.Document);
     }
 
     private static TimelineDocument CreateSeededDocument()
@@ -647,5 +785,87 @@ public class CommandPropertyTests
                     track.HeightPx);
             }
         }
+    }
+
+    [Fact]
+    public void SetClipSpeedCommand_ExtremeSlowMoAndTimelapse_SplitDetachUndoAndSerialize()
+    {
+        var baseDoc = CreateSeededDocument();
+        var stack = new CommandStack(baseDoc);
+        var fps = stack.Document.Settings.Fps;
+        var v1 = stack.Document.Tracks.First(t => t.Kind == TrackKind.Video);
+        var a1 = stack.Document.Tracks.First(t => t.Kind == TrackKind.Audio);
+        var vAsset = stack.Document.Assets.First(a => a.Kind == MediaKind.Video); // 30s
+
+        var c1Id = Guid.NewGuid();
+        var c2Id = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            c1Id, vAsset.Id, v1.Id,
+            SourceIn: TimeCode.Zero,
+            Length: TimeCode.FromSeconds(2),
+            TrackStart: TimeCode.Zero,
+            Gain: 1.0, FadeIn: TimeCode.Zero, FadeOut: TimeCode.Zero, MuteSourceAudio: false)));
+        stack.Execute(new AddClipCommand(new Clip(
+            c2Id, vAsset.Id, v1.Id,
+            SourceIn: TimeCode.Zero,
+            Length: TimeCode.FromSeconds(2),
+            TrackStart: TimeCode.FromSeconds(2),
+            Gain: 1.0, FadeIn: TimeCode.Zero, FadeOut: TimeCode.Zero, MuteSourceAudio: false)));
+
+        // Extreme slow-mo 0.05x on 2s source slice -> expands to 40s, shifting c2 cleanly to 40s
+        stack.Execute(new SetClipSpeedCommand(c1Id, 0.05, Ripple: true));
+        var slowClip = stack.Document.Clips.First(c => c.Id == c1Id);
+        var pushedC2 = stack.Document.Clips.First(c => c.Id == c2Id);
+        Assert.Equal(0.05, slowClip.EffectiveSpeed, 3);
+        Assert.Equal(TimeCode.FromSeconds(40), slowClip.Length);
+        Assert.Equal(TimeCode.FromSeconds(40), pushedC2.TrackStart);
+
+        // Undo brings back 1x (2s) and c2 back to 2s
+        stack.Undo();
+        Assert.Equal(1.0, stack.Document.Clips.First(c => c.Id == c1Id).EffectiveSpeed, 3);
+        Assert.Equal(TimeCode.FromSeconds(2), stack.Document.Clips.First(c => c.Id == c1Id).Length);
+        Assert.Equal(TimeCode.FromSeconds(2), stack.Document.Clips.First(c => c.Id == c2Id).TrackStart);
+
+        // Redo 0.05x then switch to 2.0x -> trims down to 1s, ripple pulls c2 back to 1s
+        stack.Redo();
+        stack.Execute(new SetClipSpeedCommand(c1Id, 2.0, Ripple: true));
+        var fastClip = stack.Document.Clips.First(c => c.Id == c1Id);
+        Assert.Equal(2.0, fastClip.EffectiveSpeed, 3);
+        Assert.Equal(TimeCode.FromSeconds(1), fastClip.Length);
+        Assert.Equal(TimeCode.FromSeconds(1), stack.Document.Clips.First(c => c.Id == c2Id).TrackStart);
+
+        // Split retimed clip at 0.5s timeline -> both halves stay 2.0x and right SourceIn == 1.0s
+        var rightSplitId = Guid.NewGuid();
+        stack.Execute(new SplitClipCommand(c1Id, TimeCode.FromSeconds(0.5), rightSplitId));
+        var leftHalf = stack.Document.Clips.First(c => c.Id == c1Id);
+        var rightHalf = stack.Document.Clips.First(c => c.Id == rightSplitId);
+        Assert.Equal(2.0, leftHalf.EffectiveSpeed, 3);
+        Assert.Equal(2.0, rightHalf.EffectiveSpeed, 3);
+        Assert.Equal(TimeCode.FromSeconds(1.0), rightHalf.SourceIn);
+
+        // Detach audio from retimed clip preserves EffectiveSpeed
+        var detachedId = Guid.NewGuid();
+        stack.Execute(new DetachAudioCommand(rightSplitId, detachedId, a1.Id));
+        var detached = stack.Document.Clips.First(c => c.Id == detachedId);
+        Assert.Equal(2.0, detached.EffectiveSpeed, 3);
+
+        // Extreme fast timelapse 50x on full 25s clip -> 0.5s output
+        var tlId = Guid.NewGuid();
+        stack.Execute(new AddClipCommand(new Clip(
+            tlId, vAsset.Id, v1.Id,
+            SourceIn: TimeCode.Zero,
+            Length: TimeCode.FromSeconds(25),
+            TrackStart: TimeCode.FromSeconds(60),
+            Gain: 1.0, FadeIn: TimeCode.Zero, FadeOut: TimeCode.Zero, MuteSourceAudio: false)));
+        stack.Execute(new SetClipSpeedCommand(tlId, 50.0, Ripple: false));
+        var tlClip = stack.Document.Clips.First(c => c.Id == tlId);
+        Assert.Equal(50.0, tlClip.EffectiveSpeed, 2);
+        Assert.Equal(TimeCode.FromSeconds(0.5), tlClip.Length);
+
+        // Serialization round-trip preserves Speed
+        byte[] json = ProjectSerializer.SerializeToUtf8Bytes(stack.Document);
+        var reloaded = ProjectSerializer.DeserializeFromUtf8Bytes(json);
+        Assert.Equal(50.0, reloaded.Clips.First(c => c.Id == tlId).EffectiveSpeed, 2);
+        Assert.Equal(2.0, reloaded.Clips.First(c => c.Id == c1Id).EffectiveSpeed, 3);
     }
 }

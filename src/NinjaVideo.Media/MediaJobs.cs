@@ -53,6 +53,128 @@ public static class MediaJobs
         }
     }
 
+    public static string? BuildAtempoFilter(double speed)
+    {
+        double clamped = Math.Clamp(speed, Clip.MinSpeed, Clip.MaxSpeed);
+        if (Math.Abs(clamped - 1.0) < 1e-4)
+            return null;
+
+        var stages = new List<string>();
+        double remaining = clamped;
+        while (remaining < 0.5)
+        {
+            stages.Add("atempo=0.5");
+            remaining *= 2.0;
+        }
+        while (remaining > 100.0)
+        {
+            stages.Add("atempo=100.0");
+            remaining /= 100.0;
+        }
+        stages.Add($"atempo={remaining.ToString("F6", CultureInfo.InvariantCulture)}");
+        return string.Join(',', stages);
+    }
+
+    public static async Task<JobOutcome> RunRangeAudioExtractAsync(
+        string ffmpegPath,
+        MediaAsset asset,
+        double startSeconds,
+        double durationSeconds,
+        string outputWavPath,
+        CancellationToken cancellationToken,
+        string? audioFilter = null,
+        string? inputPathOverride = null)
+    {
+        if (!asset.HasAudio || asset.Kind == MediaKind.Image)
+            return new JobOutcome(true);
+
+        string inputPath = !string.IsNullOrWhiteSpace(inputPathOverride) && File.Exists(inputPathOverride)
+            ? inputPathOverride
+            : asset.OriginalPath;
+
+        double safeStart = Math.Max(0.0, startSeconds);
+        double safeDur = Math.Max(0.1, durationSeconds);
+        string startArg = safeStart.ToString("F3", CultureInfo.InvariantCulture);
+        string durArg = safeDur.ToString("F3", CultureInfo.InvariantCulture);
+
+        string? dir = Path.GetDirectoryName(outputWavPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        var argList = new List<string>
+        {
+            "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-ss", startArg,
+            "-t", durArg,
+            "-i", inputPath,
+            "-map", "0:a:0", "-vn"
+        };
+        if (!string.IsNullOrWhiteSpace(audioFilter))
+        {
+            argList.Add("-af");
+            argList.Add(audioFilter);
+        }
+        argList.AddRange(["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-y", outputWavPath]);
+
+        int minTimeoutSec = string.IsNullOrWhiteSpace(audioFilter) ? 30 : 120;
+        var timeout = ComputeTimeout(TimeCode.FromSeconds(safeDur), minSeconds: minTimeoutSec);
+        var res = await SubprocessRunner.RunAsync(ffmpegPath, argList, cancellationToken, timeout).ConfigureAwait(false);
+        if (res.Cancelled) return new JobOutcome(false, ErrorTail: "Cancelled");
+        if (res.TimedOut) return new JobOutcome(false, ErrorTail: "Export audio range extract timed out.");
+        if (res.ExitCode != 0 || !File.Exists(outputWavPath) || new FileInfo(outputWavPath).Length < 44)
+            return new JobOutcome(false, ErrorTail: string.IsNullOrWhiteSpace(res.StderrTail) ? $"exit {res.ExitCode}" : res.StderrTail);
+
+        return new JobOutcome(true);
+    }
+
+    public static async Task<JobOutcome> RunQuickBinPosterAsync(
+        string ffmpegPath,
+        MediaAsset asset,
+        MediaCachePaths cachePaths,
+        JobExecutionContext ctx)
+    {
+        if (asset.Kind != MediaKind.Video || string.IsNullOrWhiteSpace(asset.Fingerprint) || !File.Exists(asset.OriginalPath))
+            return new JobOutcome(true);
+
+        string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        string firstThumb = cachePaths.GetThumbPath(cacheId, 1);
+        if (File.Exists(firstThumb) && new FileInfo(firstThumb).Length > 0)
+            return new JobOutcome(true);
+
+        string tmpDir = cachePaths.GetTempDir(cacheId);
+        Directory.CreateDirectory(tmpDir);
+        string tmpFile = Path.Combine(tmpDir, $"poster-{Guid.NewGuid():N}.jpg");
+        double seekSec = Math.Min(2.0, Math.Max(0.0, asset.Duration.Seconds * 0.25));
+
+        try
+        {
+            string[] args =
+            [
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
+                "-ss", seekSec.ToString("F3", CultureInfo.InvariantCulture),
+                "-i", asset.OriginalPath,
+                "-frames:v", "1",
+                "-vf", "scale=192:-2",
+                "-q:v", "4",
+                "-y", tmpFile
+            ];
+
+            var res = await SubprocessRunner.RunAsync(ffmpegPath, args, ctx.CancellationToken, TimeSpan.FromSeconds(20)).ConfigureAwait(false);
+            if (res.Cancelled) return new JobOutcome(false, ErrorTail: "Cancelled");
+            if (res.ExitCode != 0 || !File.Exists(tmpFile) || new FileInfo(tmpFile).Length == 0)
+                return new JobOutcome(false, ErrorTail: res.StderrTail);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(firstThumb)!);
+            File.Move(tmpFile, firstThumb, overwrite: true);
+            ctx.ReportProgress(100);
+            return new JobOutcome(true);
+        }
+        finally
+        {
+            TryDelete(tmpFile);
+        }
+    }
+
     public static async Task<JobOutcome> RunWaveformAsync(
         string ffmpegPath,
         MediaAsset asset,

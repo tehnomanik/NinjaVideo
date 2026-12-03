@@ -173,6 +173,7 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
         private volatile bool _running = true;
         private volatile bool _started;
         private double _startSourceSec;
+        private double _latestRequestedSourceSec;
         private long _snapshotVersion;
         private bool _eof;
         private Exception? _fatalError;
@@ -191,6 +192,7 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
 
         public PinnedFrameBuffer? GetExactFrameBlocking(double sourceSec, long snapshotVersion)
         {
+            Volatile.Write(ref _latestRequestedSourceSec, sourceSec);
             if (!_started)
             {
                 lock (_queueLock)
@@ -312,7 +314,9 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
 
                 void EnqueueFrame(Frame src, double ptsSec, double durSec, bool forceConvert)
                 {
-                    if (!forceConvert && ptsSec + durSec < skipConvertBefore)
+                    double latestReq = Volatile.Read(ref _latestRequestedSourceSec);
+                    double effectiveSkipBefore = Math.Max(skipConvertBefore, latestReq - 0.02);
+                    if (!forceConvert && ptsSec + durSec < effectiveSkipBefore)
                         return;
 
                     // Wait while read-ahead queue is full
@@ -342,7 +346,7 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
                         csConfigured = false;
                     }
 
-                    int srcRange = IsFullRangePixelFormat(fmtPix) || src.ColorRange == AVColorRange.Jpeg ? 1 : 0;
+                    int srcRange = VideoFrameRotation.IsFullRangePixelFormat(fmtPix) || src.ColorRange == AVColorRange.Jpeg ? 1 : 0;
                     var rawBuf = _pool.Rent(w, h, ptsSec, durSec, _snapshotVersion);
                     bgra.Width = w;
                     bgra.Height = h;
@@ -361,7 +365,7 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
                     PinnedFrameBuffer finalBuf = rawBuf;
                     if (_asset.RotationDegrees is 90 or 180 or 270)
                     {
-                        finalBuf = RotateBgraBuffer(rawBuf, _asset.RotationDegrees);
+                        finalBuf = VideoFrameRotation.RotateBgraBuffer(_pool, rawBuf, _asset.RotationDegrees);
                         rawBuf.Release();
                     }
 
@@ -446,60 +450,6 @@ public sealed class ExportResolver : IFrameResolver, IDisposable
                 fmt?.Dispose();
             }
         }
-
-        private PinnedFrameBuffer RotateBgraBuffer(PinnedFrameBuffer src, int rotationDegrees)
-        {
-            int sw = src.Width;
-            int sh = src.Height;
-            bool swap = rotationDegrees is 90 or 270;
-            int dw = swap ? sh : sw;
-            int dh = swap ? sw : sh;
-
-            var dst = _pool.Rent(dw, dh, src.PtsSeconds, src.DurationSeconds, src.SnapshotVersion);
-            uint* sPtr = (uint*)src.DataPtr;
-            uint* dPtr = (uint*)dst.DataPtr;
-            int sStridePx = src.Stride >> 2;
-            int dStridePx = dst.Stride >> 2;
-
-            // Matches Ffmpeg/ISO display_rotation counter-clockwise convention:
-            // side_data.rotation = +90 -> rotate 90 CCW; +270 (-90) -> rotate 90 CW; +180 -> rotate 180.
-            switch (rotationDegrees)
-            {
-                case 270: // 90 deg CW: (sx, sy) -> (dx = sh - 1 - sy, dy = sx)
-                    for (int sy = 0; sy < sh; sy++)
-                    {
-                        uint* row = sPtr + sy * sStridePx;
-                        int dx = sh - 1 - sy;
-                        for (int sx = 0; sx < sw; sx++)
-                            dPtr[sx * dStridePx + dx] = row[sx];
-                    }
-                    break;
-
-                case 90: // 90 deg CCW: (sx, sy) -> (dx = sy, dy = sw - 1 - sx)
-                    for (int sy = 0; sy < sh; sy++)
-                    {
-                        uint* row = sPtr + sy * sStridePx;
-                        for (int sx = 0; sx < sw; sx++)
-                            dPtr[(sw - 1 - sx) * dStridePx + sy] = row[sx];
-                    }
-                    break;
-
-                case 180:
-                    for (int sy = 0; sy < sh; sy++)
-                    {
-                        uint* sRow = sPtr + sy * sStridePx;
-                        uint* dRow = dPtr + (dh - 1 - sy) * dStridePx;
-                        for (int sx = 0; sx < sw; sx++)
-                            dRow[dw - 1 - sx] = sRow[sx];
-                    }
-                    break;
-            }
-
-            return dst;
-        }
-
-        private static bool IsFullRangePixelFormat(AVPixelFormat fmt) =>
-            fmt is AVPixelFormat.Yuvj420p or AVPixelFormat.Yuvj422p or AVPixelFormat.Yuvj444p or AVPixelFormat.Yuvj440p;
 
         private static bool ConfigureSwsColorspace(VideoFrameConverter sws, int cs, int srcRange)
         {

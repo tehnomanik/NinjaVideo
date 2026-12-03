@@ -1,3 +1,4 @@
+using NinjaVideo.Audio;
 using NinjaVideo.Compositing;
 using NinjaVideo.Core;
 using NinjaVideo.Media;
@@ -550,6 +551,550 @@ public class CompositorContractTests : IDisposable
             Assert.Equal(0, decoder.DecodeFailures);
             Assert.True(decoder.SeekCount <= 3, $"Expected <= 3 seeks for independent per-clip decoder, got {decoder.SeekCount}");
         }
+    }
+
+    [Fact]
+    public async Task PreviewTransition_ImageToVideo_AndVideoToVideo_BlendAllTypesDistinctly()
+    {
+        var binaries = FfmpegLocator.Resolve();
+        string imgPath = Path.Combine(_tempDir, "green.png");
+        string vidPath = Path.Combine(_tempDir, "blue.mp4");
+
+        using (var img = new SKBitmap(960, 540, SKColorType.Bgra8888, SKAlphaType.Premul))
+        {
+            using (var c = new SKCanvas(img)) c.Clear(new SKColor(20, 210, 40));
+            using var encoded = SKImage.FromBitmap(img).Encode(SKEncodedImageFormat.Png, 100)!;
+            using var fs = File.Create(imgPath);
+            encoded.SaveTo(fs);
+        }
+
+        var gen = await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+            ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#2040E0:s=960x540:r=30:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", vidPath],
+            CancellationToken.None, TimeSpan.FromSeconds(25));
+        Assert.Equal(0, gen.ExitCode);
+
+        string redVidPath = Path.Combine(_tempDir, "red.mp4");
+        var genRed = await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+            ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#E02020:s=960x540:r=30:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", redVidPath],
+            CancellationToken.None, TimeSpan.FromSeconds(25));
+        Assert.Equal(0, genRed.ExitCode);
+
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "preview_tr_appdata"));
+        var cachePaths = new MediaCachePaths(appPaths);
+        var ffprobe = new FfprobeService(binaries.FfprobePath);
+        var hwProbe = new HardwareEncoderProbe(binaries.FfmpegPath);
+
+        var imgAsset = new MediaAsset(Guid.NewGuid(), MediaKind.Image, imgPath, "img-green", TimeCode.Zero, Rational.Fps30, 960, 540, 0, "bt709", HasAudio: false);
+        var vidAsset = (await ffprobe.ProbeAsync(vidPath)).Asset;
+        var redVidAsset = (await ffprobe.ProbeAsync(redVidPath)).Asset;
+        Assert.True((await MediaJobs.RunProxyTranscodeAsync(binaries.FfmpegPath, vidAsset, Rational.Fps30, cachePaths, hwProbe, false, new JobExecutionContext(0, _ => { }, CancellationToken.None))).Succeeded);
+        Assert.True((await MediaJobs.RunProxyTranscodeAsync(binaries.FfmpegPath, redVidAsset, Rational.Fps30, cachePaths, hwProbe, false, new JobExecutionContext(0, _ => { }, CancellationToken.None))).Succeeded);
+
+        var doc = TimelineDocument.CreateDefault();
+        doc = new AddAssetCommand(imgAsset).Apply(doc);
+        doc = new AddAssetCommand(vidAsset).Apply(doc);
+        doc = new AddAssetCommand(redVidAsset).Apply(doc);
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video);
+        var fps = doc.Settings.Fps;
+
+        var imgClipId = Guid.NewGuid();
+        var vidClipId = Guid.NewGuid();
+        doc = new AddClipCommand(new Clip(imgClipId, imgAsset.Id, v1.Id, TimeCode.Zero, TimeCode.FromFrames(60, fps), TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+        doc = new AddClipCommand(new Clip(vidClipId, vidAsset.Id, v1.Id, TimeCode.Zero, vidAsset.Duration, TimeCode.FromFrames(60, fps), 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+
+        var trId = Guid.NewGuid();
+        var tr = new Transition(trId, v1.Id, imgClipId, vidClipId, TransitionType.CrossFade, TimeCode.FromFrames(15, fps));
+        doc = TransitionHandles.BuildAddTransitionWithAutoHandles(doc, v1, doc.Clips[0], doc.Clips[1], tr).Bind(doc).Apply(doc);
+
+        long snapVer = 1;
+        using var output = new NinjaVideo.Audio.MiniaudioOutput(useNullDevice: true);
+        var clock = new NinjaVideo.Audio.MasterClock(output);
+        using var readers = new NinjaVideo.Audio.AudioReaderCache(cachePaths);
+        var mixer = new NinjaVideo.Audio.AudioMixer(readers);
+        using var feeder = new NinjaVideo.Audio.AudioFeeder(output, mixer, () => new TimelineSnapshot(Volatile.Read(ref snapVer), doc));
+        using var pool = new GlobalFramePool();
+        using var resolver = new PreviewFrameResolver(pool, cachePaths);
+        using var compositor = new Compositor();
+        using var controller = new PlaybackController(output, clock, feeder, resolver, compositor, () => new TimelineSnapshot(Volatile.Read(ref snapVer), doc));
+
+        async Task<SKColor> CapturePixelAt(Guid transitionId, TransitionType type, int px, int py)
+        {
+            doc = new SetTransitionCommand(transitionId, type, TimeCode.FromFrames(15, fps)).Bind(doc).Apply(doc);
+            Interlocked.Increment(ref snapVer);
+            controller.NotifySnapshotChanged();
+            SKColor c = SKColors.Transparent;
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(30);
+                controller.WithFrontBitmap(bmp => c = bmp.GetPixel(px, py));
+                if (type == TransitionType.CrossFade && (c.Green > 40 || c.Red > 40) && c.Blue > 40) break;
+                if (type == TransitionType.WipeLeft && c.Blue > 120) break;
+            }
+            return c;
+        }
+
+        // Part A: Image (Green) -> Video (Blue) via scratch blend path
+        controller.Seek(TimeCode.FromFrames(60, fps));
+        var cfMid = await CapturePixelAt(trId, TransitionType.CrossFade, 480, 270);
+        Assert.True(cfMid.Green > 40 && cfMid.Blue > 40, $"Image->Video CrossFade midpoint should mix green & blue, got {cfMid}");
+
+        await CapturePixelAt(trId, TransitionType.WipeLeft, 100, 270);
+        SKColor wlLeft = default, wlRight = default;
+        controller.WithFrontBitmap(bmp => { wlLeft = bmp.GetPixel(100, 270); wlRight = bmp.GetPixel(800, 270); });
+        Assert.True(wlLeft.Blue > 120 && wlLeft.Green < 80, $"Image->Video WipeLeft x=100 should be blue, got {wlLeft}");
+        Assert.True(wlRight.Green > 120 && wlRight.Blue < 80, $"Image->Video WipeLeft x=800 should be green, got {wlRight}");
+
+        // Part B: Video (Red) -> Video (Blue) via direct PinnedBuffer SIMD blend path
+        var redClipId = Guid.NewGuid();
+        var vid1End = doc.Clips.First(c => c.Id == vidClipId).TrackEnd;
+        doc = new AddClipCommand(new Clip(redClipId, redVidAsset.Id, v1.Id, TimeCode.Zero, redVidAsset.Duration, vid1End, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+        // Swap order on cut or test Blue -> Red cleanly: Blue is left, Red is right
+        var tr2Id = Guid.NewGuid();
+        var tr2 = new Transition(tr2Id, v1.Id, vidClipId, redClipId, TransitionType.CrossFade, TimeCode.FromFrames(15, fps));
+        doc = TransitionHandles.BuildAddTransitionWithAutoHandles(doc, v1, doc.Clips.First(c => c.Id == vidClipId), doc.Clips.First(c => c.Id == redClipId), tr2).Bind(doc).Apply(doc);
+        Interlocked.Increment(ref snapVer);
+
+        var cut2 = doc.Clips.First(c => c.Id == redClipId).TrackStart;
+        controller.Seek(cut2);
+
+        SKColor cf2 = SKColors.Transparent;
+        var d2 = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < d2)
+        {
+            await Task.Delay(30);
+            controller.WithFrontBitmap(bmp => cf2 = bmp.GetPixel(480, 270));
+            if (cf2.Red > 40 && cf2.Blue > 40) break;
+        }
+        Assert.True(cf2.Red > 40 && cf2.Blue > 40, $"Video->Video CrossFade midpoint should mix blue & red, got {cf2}");
+
+        doc = new SetTransitionCommand(tr2Id, TransitionType.WipeLeft, TimeCode.FromFrames(15, fps)).Bind(doc).Apply(doc);
+        Interlocked.Increment(ref snapVer);
+        controller.NotifySnapshotChanged();
+        SKColor w2L = default, w2R = default;
+        var d3 = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < d3)
+        {
+            await Task.Delay(30);
+            controller.WithFrontBitmap(bmp => { w2L = bmp.GetPixel(100, 270); w2R = bmp.GetPixel(800, 270); });
+            if (w2L.Red > 120 && w2R.Blue > 120) break;
+        }
+        Assert.True(w2L.Red > 120 && w2L.Blue < 80, $"Video->Video WipeLeft x=100 should be red right clip, got {w2L}");
+        Assert.True(w2R.Blue > 120 && w2R.Red < 80, $"Video->Video WipeLeft x=800 should be blue left clip, got {w2R}");
+    }
+
+    [Fact]
+    public async Task Playback_ScrubForwardAndBackwardWhilePlaying_ResumesFreshVideoWithin250ms()
+    {
+        var binaries = FfmpegLocator.Resolve();
+        string src = Path.Combine(_tempDir, "scrub_test_45s.mp4");
+        var gen = await SubprocessRunner.RunAsync(binaries.FfmpegPath,
+            ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=960x540:r=60:d=45", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", src],
+            CancellationToken.None, TimeSpan.FromSeconds(60));
+        Assert.Equal(0, gen.ExitCode);
+
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "scrub_appdata"));
+        var cachePaths = new MediaCachePaths(appPaths);
+        var ffprobe = new FfprobeService(binaries.FfprobePath);
+        var hwProbe = new HardwareEncoderProbe(binaries.FfmpegPath);
+        var hwInfo = await hwProbe.ProbeAsync();
+
+        var asset = (await ffprobe.ProbeAsync(src)).Asset;
+        Assert.True((await MediaJobs.RunProxyTranscodeAsync(binaries.FfmpegPath, asset, Rational.Fps60, cachePaths, hwProbe, false, new JobExecutionContext(0, _ => { }, CancellationToken.None))).Succeeded);
+
+        var doc = TimelineDocument.CreateDefault() with { Settings = new ProjectSettings(Rational.Fps60, 1920, 1080, 48000) };
+        doc = new AddAssetCommand(asset).Apply(doc);
+        var v1 = doc.Tracks.First(t => t.Kind == TrackKind.Video);
+        doc = new AddClipCommand(new Clip(Guid.NewGuid(), asset.Id, v1.Id, TimeCode.Zero, asset.Duration, TimeCode.Zero, 1.0, TimeCode.Zero, TimeCode.Zero, false)).Apply(doc);
+        var snap = new TimelineSnapshot(1, doc);
+
+        using var output = new NinjaVideo.Audio.MiniaudioOutput(useNullDevice: false);
+        var clock = new NinjaVideo.Audio.MasterClock(output);
+        using var readers = new NinjaVideo.Audio.AudioReaderCache(cachePaths);
+        var mixer = new NinjaVideo.Audio.AudioMixer(readers);
+        using var feeder = new NinjaVideo.Audio.AudioFeeder(output, mixer, () => snap);
+        output.CalibrateLatency();
+        using var pool = new GlobalFramePool();
+        using var resolver = new PreviewFrameResolver(pool, cachePaths);
+        using var compositor = new Compositor();
+        using var controller = new PlaybackController(output, clock, feeder, resolver, compositor, () => snap);
+
+        long frameEvents = 0;
+        controller.FrameReady += _ => Interlocked.Increment(ref frameEvents);
+
+        controller.Play();
+        await Task.Delay(500);
+
+        // Simulate realistic 1.5s continuous 120Hz mouse drag forward & backward across [2s .. 40s] -> release at 14.0s
+        controller.BeginScrub();
+        for (int step = 0; step < 180; step++)
+        {
+            double phase = step / 180.0;
+            double t = step < 175
+                ? (2.0 + 38.0 * (0.5 - 0.5 * Math.Cos(phase * Math.PI * 5.0)))
+                : 14.0;
+            controller.ScrubTo(TimeCode.FromSeconds(t));
+            await Task.Delay(8);
+        }
+        controller.EndScrub();
+
+        long eventsBefore = Interlocked.Read(ref frameEvents);
+        var distinctHashes = new HashSet<string>();
+        int maxConsecutiveSame = 0;
+        int curSame = 0;
+        string? prevHash = null;
+        double clockStart = clock.NowSeconds;
+
+        for (int i = 0; i < 65; i++) // 65 * 30ms = 1.95s
+        {
+            await Task.Delay(30);
+            string h = "";
+            controller.WithFrontBitmap(bmp => h = HashBitmap(bmp));
+            if (!string.IsNullOrEmpty(h))
+            {
+                distinctHashes.Add(h);
+                if (h == prevHash) { curSame++; maxConsecutiveSame = Math.Max(maxConsecutiveSame, curSame); }
+                else { curSame = 0; prevHash = h; }
+            }
+        }
+
+        double clockEnd = clock.NowSeconds;
+        long eventsDuring = Interlocked.Read(ref frameEvents) - eventsBefore;
+        Assert.True(distinctHashes.Count >= 30, $"Expected >= 30 distinct frames after 120Hz drag (nullAudio={output.IsNullDevice}, hw={hwInfo.HasHardware}, clock={clockStart:F2}->{clockEnd:F2}), got {distinctHashes.Count}, events={eventsDuring}, maxSame={maxConsecutiveSame}");
+        Assert.True(maxConsecutiveSame <= 8, $"Expected max <= 8 consecutive identical 30ms samples (~240ms), got {maxConsecutiveSame} (~{maxConsecutiveSame * 30}ms freeze), clock={clockStart:F2}->{clockEnd:F2}");
+    }
+
+    [Fact]
+    public void Compositor_VideoAndImageFades_ModulateOpacityToBlackAndAcrossTracks()
+    {
+        var baseVideoAsset = new MediaAsset(
+            Guid.NewGuid(), MediaKind.Video, "/bg.mp4", "bg-1",
+            TimeCode.FromSeconds(4), Rational.Fps30, 160, 90, 0, "bt709");
+        var overlayImageAsset = new MediaAsset(
+            Guid.NewGuid(), MediaKind.Image, "/logo.png", "img-1",
+            TimeCode.FromSeconds(4), Rational.Fps30, 160, 90, 0, "bt709");
+
+        var doc0 = TimelineDocument.CreateDefault();
+        var v1Track = doc0.Tracks.First(t => t.Kind == TrackKind.Video);
+        var v2Track = new Track(Guid.NewGuid(), TrackKind.Video, "V2", 1.0, false, false, 72);
+
+        // V1: bright white video clip fading in over 1.0 s and fading out over 1.0 s
+        var v1Clip = new Clip(
+            Guid.NewGuid(), baseVideoAsset.Id, v1Track.Id,
+            TimeCode.Zero, TimeCode.FromSeconds(4), TimeCode.Zero,
+            1.0, TimeCode.FromSeconds(1.0), TimeCode.FromSeconds(1.0), false);
+
+        // V2: solid red image overlay fading in over 0.5 s starting at 1.5 s, fading out over 0.5 s at 2.5..3.0 s
+        var v2Clip = new Clip(
+            Guid.NewGuid(), overlayImageAsset.Id, v2Track.Id,
+            TimeCode.Zero, TimeCode.FromSeconds(1.5), TimeCode.FromSeconds(1.5),
+            1.0, TimeCode.FromSeconds(0.5), TimeCode.FromSeconds(0.5), false);
+
+        var doc = doc0 with
+        {
+            Tracks = doc0.Tracks.Add(v2Track),
+            Assets = [baseVideoAsset, overlayImageAsset],
+            Clips = [v1Clip, v2Clip]
+        };
+        var snap = new TimelineSnapshot(1, doc);
+
+        using var whiteBmp = new SKBitmap(160, 90, SKColorType.Bgra8888, SKAlphaType.Premul);
+        whiteBmp.Erase(new SKColor(200, 200, 200, 255));
+        using var blueBmp = new SKBitmap(160, 90, SKColorType.Bgra8888, SKAlphaType.Premul);
+        blueBmp.Erase(new SKColor(0, 80, 220, 255));
+
+        var resolver = new StubBitmapResolver(new Dictionary<Guid, SKBitmap>
+        {
+            [baseVideoAsset.Id] = whiteBmp,
+            [overlayImageAsset.Id] = blueBmp
+        });
+
+        using var compositor = new Compositor();
+        using var target = new SKBitmap(160, 90, SKColorType.Bgra8888, SKAlphaType.Premul);
+
+        // 1. Video start (0.0 s): faded completely to black
+        compositor.Render(snap, TimeCode.Zero, target, resolver);
+        var p0 = target.GetPixel(80, 45);
+        Assert.Equal(0, p0.Red);
+        Assert.Equal(0, p0.Green);
+        Assert.Equal(0, p0.Blue);
+
+        // 2. Video fade-in midpoint (0.5 s): ~50% of 200
+        compositor.Render(snap, TimeCode.FromSeconds(0.5), target, resolver);
+        var pMidIn = target.GetPixel(80, 45);
+        Assert.InRange(pMidIn.Red, 90, 110);
+
+        // 3. Video full opacity, before V2 starts (1.2 s)
+        compositor.Render(snap, TimeCode.FromSeconds(1.2), target, resolver);
+        var pFull = target.GetPixel(80, 45);
+        Assert.Equal(200, pFull.Red);
+        Assert.Equal(200, pFull.Green);
+
+        // 4. Image overlay V2 start (1.5 s): alpha 0 -> V1 shows cleanly
+        compositor.Render(snap, TimeCode.FromSeconds(1.5), target, resolver);
+        var pImgStart = target.GetPixel(80, 45);
+        Assert.InRange(pImgStart.Red, 195, 205);
+
+        // 5. Image overlay V2 full (2.2 s): pure blue overlay (0, 80, 220)
+        compositor.Render(snap, TimeCode.FromSeconds(2.2), target, resolver);
+        var pImgFull = target.GetPixel(80, 45);
+        Assert.InRange(pImgFull.Red, 0, 5);
+        Assert.InRange(pImgFull.Blue, 215, 225);
+
+        // 6. Video fade-out midpoint (3.5 s, V2 has already ended): ~50% of 200
+        compositor.Render(snap, TimeCode.FromSeconds(3.5), target, resolver);
+        var pVidOut = target.GetPixel(80, 45);
+        Assert.InRange(pVidOut.Red, 90, 110);
+    }
+
+    [Fact]
+    public void Compositor_TransformFitFillScaleOffsetRotationOpacity_RendersIdenticallyAcrossPreviewAndExportScale()
+    {
+        var portraitAsset = new MediaAsset(
+            Guid.NewGuid(), MediaKind.Video, "/phone_9x16.mp4", "phone-1",
+            TimeCode.FromSeconds(4), Rational.Fps30, 90, 160, 0, "bt709");
+
+        var doc0 = TimelineDocument.CreateDefault();
+        var v1 = doc0.Tracks.First(t => t.Kind == TrackKind.Video);
+        var clipFit = new Clip(
+            Guid.NewGuid(), portraitAsset.Id, v1.Id,
+            TimeCode.Zero, TimeCode.FromSeconds(3), TimeCode.Zero,
+            1.0, TimeCode.Zero, TimeCode.Zero, false);
+
+        using var portraitBmp = new SKBitmap(90, 160, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (var c = new SKCanvas(portraitBmp))
+        {
+            c.DrawRect(new SKRect(0, 0, 90, 80), new SKPaint { Color = new SKColor(220, 40, 40, 255) });
+            c.DrawRect(new SKRect(0, 80, 90, 160), new SKPaint { Color = new SKColor(40, 220, 40, 255) });
+        }
+
+        var resolver = new StubBitmapResolver(new Dictionary<Guid, SKBitmap> { [portraitAsset.Id] = portraitBmp });
+        using var compositor = new Compositor();
+        using var preview = new SKBitmap(320, 180, SKColorType.Bgra8888, SKAlphaType.Premul);
+
+        // 1. Default Fit (letterbox): 9:16 inside 16:9 has black bars on left/right
+        var fitDoc = doc0 with { Assets = [portraitAsset], Clips = [clipFit] };
+        compositor.Render(new TimelineSnapshot(1, fitDoc), TimeCode.FromSeconds(0.5), preview, resolver);
+        Assert.Equal(SKColors.Black, preview.GetPixel(10, 90));
+        Assert.InRange(preview.GetPixel(160, 45).Red, 210, 230);
+
+        // 2. Fill / Crop to frame: covers full 320x180 with zero black pillarbox bars
+        var clipFill = clipFit with { FillFrame = true };
+        var fillDoc = doc0 with { Assets = [portraitAsset], Clips = [clipFill] };
+        compositor.Render(new TimelineSnapshot(2, fillDoc), TimeCode.FromSeconds(0.5), preview, resolver);
+        Assert.InRange(preview.GetPixel(10, 45).Red, 210, 230);
+        Assert.InRange(preview.GetPixel(310, 45).Red, 210, 230);
+        Assert.InRange(preview.GetPixel(10, 135).Green, 210, 230);
+
+        // 3. Rotation +90 deg: top-red half rotates to the right side, bottom-green rotates to the left side
+        var clipRot = clipFit with { RotationDegrees = 90.0 };
+        var rotDoc = doc0 with { Assets = [portraitAsset], Clips = [clipRot] };
+        compositor.Render(new TimelineSnapshot(3, rotDoc), TimeCode.FromSeconds(0.5), preview, resolver);
+        Assert.InRange(preview.GetPixel(200, 90).Red, 210, 230);
+        Assert.InRange(preview.GetPixel(120, 90).Green, 210, 230);
+
+        // 4. Opacity 0.5 + OffsetX scales identically across 320x180 preview and 640x360 export
+        var clipMoved = clipFit with { Scale = 0.5, OffsetX = 480.0, Opacity = 0.5 };
+        var movedDoc = doc0 with { Assets = [portraitAsset], Clips = [clipMoved] };
+        compositor.Render(new TimelineSnapshot(4, movedDoc), TimeCode.FromSeconds(0.5), preview, resolver);
+        // OffsetX = 480 out of 1920 -> shifted +25% right (+80 px on 320 wide -> center x = 240, y = 90)
+        var pMovedPreview = preview.GetPixel(240, 75);
+        Assert.InRange(pMovedPreview.Red, 100, 120); // 220 * 0.5
+
+        using var export = new SKBitmap(640, 360, SKColorType.Bgra8888, SKAlphaType.Premul);
+        compositor.Render(new TimelineSnapshot(4, movedDoc), TimeCode.FromSeconds(0.5), export, resolver);
+        var pMovedExport = export.GetPixel(480, 150);
+        Assert.InRange(pMovedExport.Red, 100, 120);
+        Assert.Equal(SKColors.Black, export.GetPixel(160, 180));
+    }
+
+    [Fact]
+    public async Task OfflineAudioRenderer_DirectZeroCacheRangeExport_MixesTrimmedSliceWithoutCreatingCacheWav()
+    {
+        var binaries = FfmpegLocator.Resolve();
+        string src = Path.Combine(_tempDir, "range_audio_4s.mp4");
+        var genRes = await SubprocessRunner.RunAsync(
+            binaries.FfmpegPath,
+            [
+                "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-y", src
+            ],
+            CancellationToken.None,
+            TimeSpan.FromSeconds(25));
+        Assert.Equal(0, genRes.ExitCode);
+
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "range_audio_appdata"));
+        var cachePaths = new MediaCachePaths(appPaths);
+        var asset = (await new FfprobeService(binaries.FfprobePath).ProbeAsync(src)).Asset;
+        var doc0 = TimelineDocument.CreateDefault();
+        var v1 = doc0.Tracks.First(t => t.Kind == TrackKind.Video);
+        var clip = new Clip(
+            Guid.NewGuid(), asset.Id, v1.Id,
+            TimeCode.Zero, TimeCode.FromSeconds(4), TimeCode.Zero,
+            1.0, TimeCode.Zero, TimeCode.Zero, false);
+        var snap = new TimelineSnapshot(1, doc0 with { Assets = [asset], Clips = [clip] });
+
+        string outWav = Path.Combine(_tempDir, "out_slice.wav");
+        await OfflineAudioRenderer.RenderToWavAsync(
+            snap,
+            totalVideoFrames: 30,
+            presetFps: Rational.Fps30,
+            cachePaths,
+            binaries.FfmpegPath,
+            outWav,
+            rangeStartSeconds: 2.0);
+
+        Assert.True(File.Exists(outWav));
+        Assert.False(File.Exists(cachePaths.GetAudioCachePath(AssetFingerprint.GetCacheId(asset.Fingerprint))));
+
+        using var wav = AudioWaveReader.Open(outWav);
+        Assert.Equal(48000L, wav.TotalFrames);
+        short[] samples = new short[4096 * 2];
+        int read = wav.ReadFramesInt16(0, samples);
+        Assert.True(read > 0);
+        int maxAbs = samples.Max(s => Math.Abs((int)s));
+        Assert.True(maxAbs > 2000, $"Expected non-silent trimmed audio output, maxAbs={maxAbs}");
+    }
+
+    [Fact]
+    public void Compositor_ClipSpeed_ScalesSourceFrameTime_SlowAndFast()
+    {
+        var red = new SKBitmap(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var green = new SKBitmap(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (var c = new SKCanvas(red)) c.Clear(new SKColor(220, 20, 20, 255));
+        using (var c = new SKCanvas(green)) c.Clear(new SKColor(20, 220, 20, 255));
+
+        try
+        {
+            var doc0 = TimelineDocument.CreateDefault();
+            var v1 = doc0.Tracks.First(t => t.Kind == TrackKind.Video);
+            var asset = new MediaAsset(
+                Guid.NewGuid(), MediaKind.Video, "speed_test.mp4", "fp-speed",
+                TimeCode.FromSeconds(10), Rational.Fps30, 1920, 1080, 0, "bt709", HasAudio: false);
+
+            var resolver = new ThresholdSourceTimeResolver(red, green, TimeCode.FromSeconds(1.5));
+            var compositor = new Compositor();
+            using var canvas = new SKBitmap(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul);
+
+            // 0.25x slow-mo: t=2.0s maps to sourceTime=0.5s -> Red
+            var slowClip = new Clip(
+                Guid.NewGuid(), asset.Id, v1.Id,
+                TimeCode.Zero, TimeCode.FromSeconds(16), TimeCode.Zero,
+                1.0, TimeCode.Zero, TimeCode.Zero, false, Speed: 0.25);
+            var slowDoc = doc0 with { Assets = [asset], Clips = [slowClip] };
+            compositor.Render(new TimelineSnapshot(1, slowDoc), TimeCode.FromSeconds(2.0), canvas, resolver);
+            Assert.True(canvas.GetPixel(32, 32).Red > 200);
+
+            // 4.0x fast-forward: t=0.75s maps to sourceTime=3.0s -> Green
+            var fastClip = slowClip with { Length = TimeCode.FromSeconds(2), Speed = 4.0 };
+            var fastDoc = doc0 with { Assets = [asset], Clips = [fastClip] };
+            compositor.Render(new TimelineSnapshot(2, fastDoc), TimeCode.FromSeconds(0.75), canvas, resolver);
+            Assert.True(canvas.GetPixel(32, 32).Green > 200);
+        }
+        finally
+        {
+            red.Dispose();
+            green.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task OfflineAudioRenderer_RetimedClips_ExtremeSlowAndFast_AppliesAtempoFilter()
+    {
+        Assert.Equal("atempo=0.5,atempo=0.5,atempo=0.5,atempo=0.5,atempo=0.5,atempo=0.640000", MediaJobs.BuildAtempoFilter(0.02));
+        Assert.Equal("atempo=50.000000", MediaJobs.BuildAtempoFilter(50.0));
+        Assert.Null(MediaJobs.BuildAtempoFilter(1.0));
+
+        var binaries = FfmpegLocator.Resolve();
+        string src = Path.Combine(_tempDir, "retime_audio_2s.mp4");
+        var genRes = await SubprocessRunner.RunAsync(
+            binaries.FfmpegPath,
+            [
+                "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-y", src
+            ],
+            CancellationToken.None,
+            TimeSpan.FromSeconds(25));
+        Assert.Equal(0, genRes.ExitCode);
+
+        var appPaths = new AppDataPaths(Path.Combine(_tempDir, "retime_audio_appdata"));
+        var cachePaths = new MediaCachePaths(appPaths);
+        var asset = (await new FfprobeService(binaries.FfprobePath).ProbeAsync(src)).Asset;
+        var doc0 = TimelineDocument.CreateDefault();
+        var v1 = doc0.Tracks.First(t => t.Kind == TrackKind.Video);
+
+        // Clip 1: 0.25x slow-mo using 0.5s source -> 2.0s output (at 0..2s)
+        var slowClip = new Clip(
+            Guid.NewGuid(), asset.Id, v1.Id,
+            TimeCode.Zero, TimeCode.FromSeconds(2), TimeCode.Zero,
+            1.0, TimeCode.Zero, TimeCode.Zero, false, Speed: 0.25);
+
+        // Clip 2: 8x timelapse using 2.0s source -> 0.25s output (at 2..2.25s)
+        var fastClip = new Clip(
+            Guid.NewGuid(), asset.Id, v1.Id,
+            TimeCode.Zero, TimeCode.FromFrames(8, Rational.Fps30), TimeCode.FromSeconds(2),
+            1.0, TimeCode.Zero, TimeCode.Zero, false, Speed: 8.0);
+
+        var snap = new TimelineSnapshot(1, doc0 with { Assets = [asset], Clips = [slowClip, fastClip] });
+        string outWav = Path.Combine(_tempDir, "retimed_export.wav");
+        await OfflineAudioRenderer.RenderToWavAsync(
+            snap,
+            totalVideoFrames: 68,
+            presetFps: Rational.Fps30,
+            cachePaths,
+            binaries.FfmpegPath,
+            outWav);
+
+        using var wav = AudioWaveReader.Open(outWav);
+        short[] slowSamples = new short[4096 * 2];
+        int readSlow = wav.ReadFramesInt16(4800, slowSamples);
+        Assert.True(readSlow > 0);
+        Assert.True(slowSamples.Max(s => Math.Abs((int)s)) > 1000, "Expected non-silent slow-mo audio output.");
+
+        // Check fast-forward region around 2.1s -> sample 100800
+        short[] fastSamples = new short[2048 * 2];
+        int readFast = wav.ReadFramesInt16(48000 * 2 + 1200, fastSamples);
+        Assert.True(readFast > 0);
+        Assert.True(fastSamples.Max(s => Math.Abs((int)s)) > 1000, "Expected non-silent fast-forward audio output.");
+
+        // Verify AudioMixer real-time mode resamples 2x and mutes extreme 0.05x
+        string cacheId = AssetFingerprint.GetCacheId(asset.Fingerprint);
+        string cachedWav = cachePaths.GetAudioCachePath(cacheId);
+        WriteTestWav(cachedWav, 48000, 2, 2.0, 440.0);
+        using var rtReaders = new AudioReaderCache(cachePaths);
+        var mixer = new AudioMixer(rtReaders);
+        float[] rtBuf = new float[AudioMixer.SubBlockFrames * AudioMixer.Channels];
+
+        var rtSlowExtreme = new TimelineSnapshot(2, doc0 with { Assets = [asset], Clips = [slowClip with { Speed = 0.05, Length = TimeCode.FromSeconds(10) }] });
+        mixer.Mix(rtSlowExtreme, 0.5, AudioMixer.SubBlockFrames, rtBuf, MixMode.Realtime);
+        Assert.Equal(0f, rtBuf.Max(Math.Abs));
+
+        var rtFastWithinBand = new TimelineSnapshot(3, doc0 with { Assets = [asset], Clips = [slowClip with { Speed = 2.0, Length = TimeCode.FromSeconds(1) }] });
+        mixer.Mix(rtFastWithinBand, 0.25, AudioMixer.SubBlockFrames, rtBuf, MixMode.Realtime);
+        Assert.True(rtBuf.Max(Math.Abs) > 0.05f);
+    }
+
+    private sealed class ThresholdSourceTimeResolver : IFrameResolver
+    {
+        private readonly SKBitmap _before;
+        private readonly SKBitmap _after;
+        private readonly TimeCode _threshold;
+        public ThresholdSourceTimeResolver(SKBitmap before, SKBitmap after, TimeCode threshold)
+        {
+            _before = before;
+            _after = after;
+            _threshold = threshold;
+        }
+        public ResolvedFrame ResolveVideoFrame(MediaAsset asset, TimeCode sourceTime, long snapshotVersion, bool allowStale) =>
+            new(sourceTime < _threshold ? _before : _after);
     }
 
     private sealed class StubBitmapResolver : IFrameResolver

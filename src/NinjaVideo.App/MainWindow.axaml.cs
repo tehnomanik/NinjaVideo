@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using NinjaVideo.App.ViewModels;
 
 namespace NinjaVideo.App;
@@ -11,6 +12,7 @@ public partial class MainWindow : Window
 {
     private Point? _binDragStart;
     private MediaBinItemViewModel? _binDragItem;
+    private CachedBinItemViewModel? _cacheDragItem;
     private Point? _transitionDragStart;
     private TrackHeaderViewModel? _resizingTrack;
     private double _trackResizeStartScreenY;
@@ -26,6 +28,10 @@ public partial class MainWindow : Window
         Timeline.AssetDropped += (assetId, trackId, dropTime) =>
         {
             ViewModel?.InsertAssetAt(assetId, trackId, dropTime);
+        };
+        Timeline.CachedPathDropped += (path, trackId, dropTime) =>
+        {
+            ViewModel?.ImportPathAndInsertAt(path, trackId, dropTime);
         };
 
         Timeline.SizeChanged += (_, e) =>
@@ -44,6 +50,12 @@ public partial class MainWindow : Window
         Timeline.ScrubEnded += () => ViewModel?.EndScrub();
         Timeline.ContextMenuRequested += OnTimelineContextMenuRequested;
 
+        PreviewOverlay.TransformDragStarted = () => ViewModel?.BeginClipTransformDrag();
+        PreviewOverlay.TransformPreviewed = (clipId, scale, offX, offY, rotDeg) =>
+            ViewModel?.PreviewClipTransformFromOverlay(clipId, scale, offX, offY, rotDeg);
+        PreviewOverlay.TransformDragCommitted = () => ViewModel?.CommitClipTransformDrag();
+        PreviewOverlay.TransformDragCancelled = () => ViewModel?.CancelUiTransactionIfActive();
+
         TrackHeadersScroller.AddHandler(InputElement.PointerWheelChangedEvent, (_, e) =>
         {
             if (ViewModel is null) return;
@@ -57,6 +69,23 @@ public partial class MainWindow : Window
         ClipGainSlider.AddHandler(PointerPressedEvent, (_, _) => ViewModel?.BeginClipGainDrag(), RoutingStrategies.Tunnel, handledEventsToo: true);
         ClipGainSlider.AddHandler(PointerReleasedEvent, (_, _) => ViewModel?.CommitClipGainDrag(), RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
         ClipGainSlider.AddHandler(PointerCaptureLostEvent, (_, _) => ViewModel?.CommitClipGainDrag(), RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
+
+        foreach (var transformSlider in new[] { ClipScaleSlider, ClipOffsetXSlider, ClipOffsetYSlider, ClipRotationSlider, ClipOpacitySlider })
+        {
+            transformSlider.AddHandler(PointerPressedEvent, (_, _) => ViewModel?.BeginClipTransformDrag(), RoutingStrategies.Tunnel, handledEventsToo: true);
+            transformSlider.AddHandler(PointerReleasedEvent, (_, _) => ViewModel?.CommitClipTransformDrag(), RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
+            transformSlider.AddHandler(PointerCaptureLostEvent, (_, _) => ViewModel?.CommitClipTransformDrag(), RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
+        }
+
+        MediaBinList.AddHandler(InputElement.PointerPressedEvent, OnMediaBinPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        MediaBinCacheList.AddHandler(InputElement.PointerPressedEvent, OnMediaBinCachePointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(InputElement.PointerMovedEvent, OnMediaBinPointerMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(InputElement.PointerReleasedEvent, (_, _) =>
+        {
+            _binDragStart = null;
+            _binDragItem = null;
+            _cacheDragItem = null;
+        }, RoutingStrategies.Tunnel, handledEventsToo: true);
 
         DataContextChanged += (_, _) =>
         {
@@ -87,7 +116,11 @@ public partial class MainWindow : Window
         switch (e.Key)
         {
             case Key.Escape:
-                if (Timeline.CancelActiveGesture())
+                if (PreviewOverlay.CancelActiveGesture())
+                {
+                    e.Handled = true;
+                }
+                else if (Timeline.CancelActiveGesture())
                 {
                     e.Handled = true;
                 }
@@ -124,7 +157,10 @@ public partial class MainWindow : Window
                 break;
             case Key.Delete:
             case Key.Back:
-                ViewModel.DeleteSelectedWithShift(shift);
+                if (MediaBinList.IsKeyboardFocusWithin && MediaBinList.SelectedItem is MediaBinItemViewModel binItem)
+                    ViewModel.RemoveMediaBinItem(binItem);
+                else
+                    ViewModel.DeleteSelectedWithShift(shift);
                 e.Handled = true;
                 break;
             case Key.O when ctrl:
@@ -213,52 +249,352 @@ public partial class MainWindow : Window
     private void OnImportClick(object? sender, RoutedEventArgs e) => _ = ImportAsync();
     private void OnRelinkClick(object? sender, RoutedEventArgs e) => _ = RelinkAsync();
 
+    private void OnBinTilesViewClick(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not null) ViewModel.BinView = BinViewMode.Tiles;
+    }
+
+    private void OnBinDetailsViewClick(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not null) ViewModel.BinView = BinViewMode.List;
+    }
+
+    private void OnBinCacheViewClick(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not null) ViewModel.BinView = BinViewMode.Cache;
+    }
+
+    private void OnRefreshCacheListClick(object? sender, RoutedEventArgs e)
+    {
+        ViewModel?.RefreshCacheUsageAsync();
+    }
+
+    private void OnClearUnusedCachesClick(object? sender, RoutedEventArgs e)
+    {
+        ViewModel?.CleanUnusedCachesCommand.Execute(null);
+    }
+
+    private void OnAddCachedItemClick(object? sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (ViewModel is null) return;
+        if ((sender as Control)?.DataContext is CachedBinItemViewModel item)
+            ViewModel.AddCachedItemToTimeline(item);
+    }
+
+    private void OnClearCachedItemClick(object? sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (ViewModel is null) return;
+        if ((sender as Control)?.DataContext is CachedBinItemViewModel item)
+            ViewModel.ClearCacheById(item.CacheId, item.ProjectAssetId, item.OriginalPath);
+    }
+
+    private void OnMediaBinCacheDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (ViewModel is null || IsClickInsideButton(e.Source)) return;
+        if (MediaBinCacheList.SelectedItem is CachedBinItemViewModel item)
+            ViewModel.AddCachedItemToTimeline(item);
+    }
+
+    private void OnMediaBinRemoveItemClick(object? sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (ViewModel is null) return;
+        if ((sender as Control)?.DataContext is MediaBinItemViewModel item)
+            ViewModel.RemoveMediaBinItem(item, removeFromTimelineToo: false);
+    }
+
+    private static bool IsClickInsideButton(object? source) =>
+        source is Visual v && (v is Button || v.FindAncestorOfType<Button>() is not null);
+
     private void OnMediaBinDoubleTapped(object? sender, TappedEventArgs e)
     {
-        if (ViewModel is null) return;
+        if (ViewModel is null || IsClickInsideButton(e.Source)) return;
         if (MediaBinList.SelectedItem is MediaBinItemViewModel item)
         {
             ViewModel.InsertAssetAtPlayhead(item.AssetId);
         }
     }
 
-    private void OnMediaBinPointerPressed(object? sender, PointerPressedEventArgs e)
+    private static MediaBinItemViewModel? ResolveBinItemFromSource(object? source)
     {
-        var pt = e.GetCurrentPoint(MediaBinList);
+        if (source is StyledElement se && se.DataContext is MediaBinItemViewModel direct)
+            return direct;
+        if (source is Visual v)
+        {
+            var container = v.FindAncestorOfType<ListBoxItem>();
+            if (container?.DataContext is MediaBinItemViewModel containerItem)
+                return containerItem;
+        }
+        return null;
+    }
+
+    private static CachedBinItemViewModel? ResolveCacheItemFromSource(object? source)
+    {
+        if (source is StyledElement se && se.DataContext is CachedBinItemViewModel direct)
+            return direct;
+        if (source is Visual v)
+        {
+            var container = v.FindAncestorOfType<ListBoxItem>();
+            if (container?.DataContext is CachedBinItemViewModel containerItem)
+                return containerItem;
+        }
+        return null;
+    }
+
+    private void OnMediaBinCachePointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (IsClickInsideButton(e.Source)) return;
+        var pt = e.GetCurrentPoint(MediaBinCacheList);
+
+        if (pt.Properties.IsRightButtonPressed && ViewModel is not null)
+        {
+            if (ResolveCacheItemFromSource(e.Source) is { } rItem)
+            {
+                MediaBinCacheList.SelectedItem = rItem;
+                ShowMediaBinCacheContextMenu(rItem);
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (!pt.Properties.IsLeftButtonPressed) return;
 
-        if ((e.Source as Control)?.DataContext is MediaBinItemViewModel item)
+        if (ResolveCacheItemFromSource(e.Source) is { } item && item.CanAddToTimeline)
         {
             _binDragStart = pt.Position;
-            _binDragItem = item;
+            _binDragItem = null;
+            _cacheDragItem = item;
         }
         else
         {
             _binDragStart = null;
             _binDragItem = null;
+            _cacheDragItem = null;
         }
+    }
+
+    private void ShowMediaBinCacheContextMenu(CachedBinItemViewModel item)
+    {
+        if (ViewModel is null) return;
+        var items = new List<object>();
+
+        var addItem = new MenuItem
+        {
+            Header = "Add to Timeline at Playhead",
+            IsEnabled = item.CanAddToTimeline
+        };
+        addItem.Click += (_, _) => ViewModel.AddCachedItemToTimeline(item);
+        items.Add(addItem);
+
+        items.Add(new Separator());
+
+        var clearItem = new MenuItem
+        {
+            Header = $"Clear cache ({item.FormattedSize})"
+        };
+        clearItem.Click += (_, _) => ViewModel.ClearCacheById(item.CacheId, item.ProjectAssetId, item.OriginalPath);
+        items.Add(clearItem);
+
+        var menu = new ContextMenu { ItemsSource = items };
+        MediaBinCacheList.ContextMenu = menu;
+        menu.Open(MediaBinCacheList);
+    }
+
+    private void OnMediaBinPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (IsClickInsideButton(e.Source)) return;
+        var pt = e.GetCurrentPoint(MediaBinList);
+
+        if (pt.Properties.IsRightButtonPressed && ViewModel is not null)
+        {
+            if (ResolveBinItemFromSource(e.Source) is { } rItem)
+            {
+                MediaBinList.SelectedItem = rItem;
+                ShowMediaBinContextMenu(rItem);
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (!pt.Properties.IsLeftButtonPressed) return;
+
+        if (ResolveBinItemFromSource(e.Source) is { } item)
+        {
+            _binDragStart = pt.Position;
+            _binDragItem = item;
+            _cacheDragItem = null;
+        }
+        else
+        {
+            _binDragStart = null;
+            _binDragItem = null;
+            _cacheDragItem = null;
+        }
+    }
+
+    private void ShowMediaBinContextMenu(MediaBinItemViewModel item)
+    {
+        if (ViewModel is null) return;
+        var items = new List<object>();
+
+        var insertItem = new MenuItem
+        {
+            Header = "Insert at Playhead",
+            IsEnabled = item.IsReadyToInsert
+        };
+        insertItem.Click += (_, _) => ViewModel.InsertAssetAtPlayhead(item.AssetId);
+        items.Add(insertItem);
+
+        if (item.Asset.State == NinjaVideo.Core.AssetState.Failed)
+        {
+            var relinkItem = new MenuItem { Header = "Relink file..." };
+            relinkItem.Click += async (_, _) =>
+            {
+                var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = $"Relink {item.FileName}",
+                    AllowMultiple = false
+                });
+                string? path = files.FirstOrDefault()?.TryGetLocalPath();
+                if (!string.IsNullOrWhiteSpace(path))
+                    await ViewModel.RelinkAssetAsync(item.AssetId, path);
+            };
+            items.Add(relinkItem);
+        }
+
+        if (item.Asset.Kind == NinjaVideo.Core.MediaKind.Video &&
+            item.Asset.State is not NinjaVideo.Core.AssetState.Probing and not NinjaVideo.Core.AssetState.Quarantined and not NinjaVideo.Core.AssetState.Failed)
+        {
+            if (item.Asset.State == NinjaVideo.Core.AssetState.ReadyWithProxy)
+            {
+                items.Add(new MenuItem
+                {
+                    Header = "Video proxy: Ready (active)",
+                    IsEnabled = false
+                });
+            }
+            else if (item.IsProxyActive || item.Asset.State == NinjaVideo.Core.AssetState.Transcoding)
+            {
+                items.Add(new MenuItem
+                {
+                    Header = $"Transcoding video proxy ({item.Asset.ProxyProgressPercent}%)...",
+                    IsEnabled = false
+                });
+            }
+            else
+            {
+                var transcodeItem = new MenuItem { Header = "Transcode video proxy" };
+                transcodeItem.Click += (_, _) => ViewModel.TranscodeMediaBinItem(item);
+                items.Add(transcodeItem);
+            }
+        }
+
+        if (item.Asset.HasAudio &&
+            item.Asset.Kind != NinjaVideo.Core.MediaKind.Image &&
+            item.Asset.State is not NinjaVideo.Core.AssetState.Probing and not NinjaVideo.Core.AssetState.Quarantined and not NinjaVideo.Core.AssetState.Failed)
+        {
+            if (item.HasAudioCache)
+            {
+                items.Add(new MenuItem
+                {
+                    Header = "Audio cache: Extracted",
+                    IsEnabled = false
+                });
+            }
+            else
+            {
+                var extractAudioItem = new MenuItem { Header = "Extract audio & waveform" };
+                extractAudioItem.Click += (_, _) => ViewModel.ExtractAudioMediaBinItem(item);
+                items.Add(extractAudioItem);
+            }
+        }
+
+        if (item.IsCached && !string.IsNullOrEmpty(item.CacheId))
+        {
+            var clearCacheItem = new MenuItem
+            {
+                Header = $"Clear cache ({item.CacheSizeText})"
+            };
+            clearCacheItem.Click += (_, _) => ViewModel.ClearCacheById(item.CacheId, item.AssetId, item.OriginalPath);
+            items.Add(clearCacheItem);
+        }
+
+        items.Add(new Separator());
+
+        if (item.TimelineUseCount > 0)
+        {
+            var removeBinOnly = new MenuItem
+            {
+                Header = $"Remove from Bin (in use by {item.TimelineUseCount} clip(s))",
+                IsEnabled = false
+            };
+            items.Add(removeBinOnly);
+
+            var removeAll = new MenuItem
+            {
+                Header = $"Remove from Bin & Timeline ({item.TimelineUseCount} clip(s))"
+            };
+            removeAll.Click += (_, _) => ViewModel.RemoveMediaBinItem(item, removeFromTimelineToo: true);
+            items.Add(removeAll);
+        }
+        else
+        {
+            var removeItem = new MenuItem { Header = "Remove from Bin (Del)" };
+            removeItem.Click += (_, _) => ViewModel.RemoveMediaBinItem(item, removeFromTimelineToo: false);
+            items.Add(removeItem);
+        }
+
+        var menu = new ContextMenu { ItemsSource = items };
+        MediaBinList.ContextMenu = menu;
+        menu.Open(MediaBinList);
     }
 
     private async void OnMediaBinPointerMoved(object? sender, PointerEventArgs e)
     {
-        if (_binDragStart is null || _binDragItem is null) return;
-        var pt = e.GetCurrentPoint(MediaBinList);
+        if (_binDragStart is null || (_binDragItem is null && _cacheDragItem is null)) return;
+        Visual referenceList = _cacheDragItem is not null ? MediaBinCacheList : MediaBinList;
+        var pt = e.GetCurrentPoint(referenceList);
         if (!pt.Properties.IsLeftButtonPressed)
         {
             _binDragStart = null;
             _binDragItem = null;
+            _cacheDragItem = null;
             return;
         }
 
         var delta = pt.Position - _binDragStart.Value;
         if (Math.Abs(delta.X) < 6 && Math.Abs(delta.Y) < 6) return;
 
-        var item = _binDragItem;
+        var binItem = _binDragItem;
+        var cacheItem = _cacheDragItem;
         _binDragStart = null;
         _binDragItem = null;
+        _cacheDragItem = null;
 
         var data = new DataObject();
-        data.Set("NinjaVideo.AssetId", item.AssetId.ToString("D"));
+        if (binItem is not null)
+        {
+            data.Set("NinjaVideo.AssetId", binItem.AssetId.ToString("D"));
+        }
+        else if (cacheItem is not null)
+        {
+            if (cacheItem.ProjectAssetId is { } projAssetId)
+            {
+                data.Set("NinjaVideo.AssetId", projAssetId.ToString("D"));
+            }
+            else if (!string.IsNullOrWhiteSpace(cacheItem.OriginalPath))
+            {
+                data.Set("NinjaVideo.CachedPath", cacheItem.OriginalPath);
+                data.Set("NinjaVideo.CachedName", cacheItem.DisplayName);
+                data.Set("NinjaVideo.CachedKind", cacheItem.InferredKind.ToString());
+            }
+            else
+            {
+                return;
+            }
+        }
         await DragDrop.DoDragDrop(e, data, DragDropEffects.Copy);
     }
 
@@ -522,6 +858,25 @@ public partial class MainWindow : Window
             dupItem.Click += (_, _) => ViewModel.DuplicateClipById(cid);
             items.Add(dupItem);
 
+            double[] fadePresets = [0.0, 0.25, 0.5, 1.0, 2.0, 3.0];
+            var fadeInMenu = new MenuItem { Header = "Fade in ▸" };
+            fadeInMenu.ItemsSource = fadePresets.Select(sec =>
+            {
+                var mi = new MenuItem { Header = sec == 0.0 ? "Off (0 s)" : $"{sec:0.##} s" };
+                mi.Click += (_, _) => ViewModel.SetClipFadeInSeconds(cid, sec);
+                return mi;
+            }).ToList();
+            items.Add(fadeInMenu);
+
+            var fadeOutMenu = new MenuItem { Header = "Fade out ▸" };
+            fadeOutMenu.ItemsSource = fadePresets.Select(sec =>
+            {
+                var mi = new MenuItem { Header = sec == 0.0 ? "Off (0 s)" : $"{sec:0.##} s" };
+                mi.Click += (_, _) => ViewModel.SetClipFadeOutSeconds(cid, sec);
+                return mi;
+            }).ToList();
+            items.Add(fadeOutMenu);
+
             items.Add(new Separator());
 
             var deleteItem = new MenuItem { Header = "Delete (Del)" };
@@ -550,6 +905,24 @@ public partial class MainWindow : Window
                     return mi;
                 }).ToList();
                 items.Add(trMenu);
+            }
+
+            if (ViewModel.GetTrackKind(trackId) == NinjaVideo.Core.TrackKind.Video)
+            {
+                var clickedClip = ViewModel.Document.Clips.FirstOrDefault(c => c.Id == cid);
+                if (clickedClip is not null)
+                {
+                    var fillToggle = new MenuItem
+                    {
+                        Header = clickedClip.FillFrame ? "Fit inside frame (letterbox)" : "Fill / Crop to frame"
+                    };
+                    fillToggle.Click += (_, _) => ViewModel.ToggleClipFillFrame(cid);
+                    items.Add(fillToggle);
+
+                    var resetTransform = new MenuItem { Header = "Reset transform" };
+                    resetTransform.Click += (_, _) => ViewModel.ResetClipTransform(cid);
+                    items.Add(resetTransform);
+                }
             }
 
             items.Add(new Separator());

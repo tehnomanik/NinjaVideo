@@ -128,6 +128,8 @@ public sealed class TimelineControl : Control
     private static readonly IBrush RangeOutsideDimBrush = new SolidColorBrush(Color.Parse("#24000000"));
     private static readonly IBrush RangeMarkerBrush = new SolidColorBrush(Color.Parse("#22D3EE"));
     private static readonly IBrush RangeFillBrush = new SolidColorBrush(Color.Parse("#2622D3EE"));
+    private static readonly IBrush DropPreviewFillBrush = new SolidColorBrush(Color.Parse("#4438BDF8"));
+    private static readonly IBrush DropLockedFillBrush = new SolidColorBrush(Color.Parse("#33EF4444"));
 
     private static readonly IPen GridPen = new Pen(new SolidColorBrush(Color.Parse("#232732")), 1);
     private static readonly IPen MajorTickPen = new Pen(new SolidColorBrush(Color.Parse("#586173")), 1);
@@ -137,12 +139,15 @@ public sealed class TimelineControl : Control
     private static readonly IPen SelectedClipPen = new Pen(new SolidColorBrush(Color.Parse("#63B3FF")), 2);
     private static readonly IPen TransitionBracketPen = new Pen(new SolidColorBrush(Color.Parse("#F59E0B")), 1.5);
     private static readonly IPen SelectedTransitionPen = new Pen(new SolidColorBrush(Color.Parse("#FCD34D")), 2);
+    private static readonly IPen DropPreviewPen = new Pen(new SolidColorBrush(Color.Parse("#38BDF8")), 1.5);
+    private static readonly IPen DropLockedPen = new Pen(new SolidColorBrush(Color.Parse("#EF4444")), 1.5);
     private static readonly IPen TrimHoverPen = new Pen(SelectionHandleBrush, 3);
     private static readonly IPen SnapGuidePen = new Pen(SnapGuideBrush, 1.5);
     private static readonly IPen WaveformStrokePen = new Pen(WaveformPenBrush, 1.2);
     private static readonly IPen PlayheadPen = new Pen(PlayheadBrush, 1.5);
     private static readonly IPen ScrubShadowPen = new Pen(ScrubShadowBrush, 1);
     private static readonly IPen RangeMarkerPen = new Pen(RangeMarkerBrush, 1.5);
+    private static readonly IPen FadeCurvePen = new Pen(SelectionHandleBrush, 1.5);
 
     private static readonly Typeface MonoTypeface = new("Consolas, Menlo, monospace");
     private static readonly Typeface UiTypeface = Typeface.Default;
@@ -234,6 +239,11 @@ public sealed class TimelineControl : Control
     private TimeCode? _snapGuideTime;
     private Guid? _dropCutTrackId;
     private TimeCode? _dropCutTime;
+    private Guid? _dropAssetTrackId;
+    private TimeCode? _dropAssetTime;
+    private TimeCode _dropAssetDuration;
+    private string? _dropAssetLabel;
+    private bool _dropAssetBlocked;
 
     // Active drag state
     private double _dragStartX;
@@ -278,6 +288,7 @@ public sealed class TimelineControl : Control
     public ITimelineEditHost? EditHost { get; set; }
 
     public event Action<Guid, Guid, TimeCode>? AssetDropped;
+    public event Action<string, Guid, TimeCode>? CachedPathDropped;
     public event Action? ScrubStarted;
     public event Action<TimeCode>? Scrubbed;
     public event Action? ScrubEnded;
@@ -552,7 +563,7 @@ public sealed class TimelineControl : Control
                     _dragMode = DragMode.ResizeTransition;
                     _dragInitialTransition = hitTransition;
                     _dragTransCutFlicks = leftClip.TrackEnd.Flicks;
-                    _dragTransMaxFrames = TransitionHandles.ComputeMaxFrames(Document, leftClip, rightClip);
+                    _dragTransMaxFrames = TransitionHandles.ComputeMaxAutoHandleFrames(Document, leftClip, rightClip);
                     _dragStartX = pos.X;
                     EditHost.BeginTransaction("Resize transition");
                     _dragTransactionOpen = true;
@@ -657,7 +668,7 @@ public sealed class TimelineControl : Control
 
             if (desiredFrames > _dragTransMaxFrames)
             {
-                EditHost.NotifyStatusHint($"Transition limited to {_dragTransMaxFrames} frames by available media handles");
+                EditHost.NotifyStatusHint($"Transition limited to {_dragTransMaxFrames} frames by clip length");
             }
             else
             {
@@ -889,15 +900,34 @@ public sealed class TimelineControl : Control
 
     private void OnDragOver(object? sender, DragEventArgs e)
     {
-        if (e.Data.Contains("NinjaVideo.AssetId"))
+        if (e.Data.Get("NinjaVideo.AssetId") is string idStr && Guid.TryParse(idStr, out var assetId))
         {
-            e.DragEffects = DragDropEffects.Copy;
+            var pos = e.GetPosition(this);
+            var (track, startTime, duration, label, blocked, snapGuide) = ResolveAssetDropPlacement(assetId, pos);
+            SetAssetDropPreview(track, startTime, duration, label, blocked, snapGuide);
+            e.DragEffects = blocked ? DragDropEffects.None : DragDropEffects.Copy;
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Data.Get("NinjaVideo.CachedPath") is string cachedPath && !string.IsNullOrWhiteSpace(cachedPath))
+        {
+            var pos = e.GetPosition(this);
+            var kindStr = e.Data.Get("NinjaVideo.CachedKind") as string;
+            var cachedKind = Enum.TryParse<MediaKind>(kindStr, out var parsedKind) ? parsedKind : MediaKind.Video;
+            var cachedName = (e.Data.Get("NinjaVideo.CachedName") as string) ?? Path.GetFileName(cachedPath);
+            var (track, startTime, duration, label, blocked, snapGuide) = ResolveCachedPathDropPlacement(cachedName, cachedKind, pos);
+            SetAssetDropPreview(track, startTime, duration, label, blocked, snapGuide);
+            e.DragEffects = blocked ? DragDropEffects.None : DragDropEffects.Copy;
+            InvalidateVisual();
             e.Handled = true;
             return;
         }
 
         if (e.Data.Contains("NinjaVideo.Transition"))
         {
+            ClearAssetDropPreview();
             var pos = e.GetPosition(this);
             var track = FindTrackAtY(pos.Y);
             if (track is not null && !track.Locked && FindNearestCutOnTrack(track, pos.X, thresholdPx: 28.0, out var cutL, out _) && cutL is not null)
@@ -919,25 +949,41 @@ public sealed class TimelineControl : Control
 
     private void OnDragLeave(object? sender, DragEventArgs e)
     {
-        if (_dropCutTrackId.HasValue)
-        {
-            _dropCutTrackId = null;
-            _dropCutTime = null;
+        bool dirty = _dropCutTrackId.HasValue || _dropAssetTrackId.HasValue || _snapGuideTime.HasValue;
+        _dropCutTrackId = null;
+        _dropCutTime = null;
+        ClearAssetDropPreview();
+        if (dirty)
             InvalidateVisual();
-        }
     }
 
     private void OnDrop(object? sender, DragEventArgs e)
     {
         _dropCutTrackId = null;
         _dropCutTime = null;
+        ClearAssetDropPreview();
 
         if (e.Data.Get("NinjaVideo.AssetId") is string idStr && Guid.TryParse(idStr, out var assetId))
         {
             var pos = e.GetPosition(this);
-            var dropTime = XToQuantizedTime(pos.X);
-            var trackId = HitTestTrackId(pos.Y);
-            AssetDropped?.Invoke(assetId, trackId, dropTime);
+            var (track, startTime, _, _, _, _) = ResolveAssetDropPlacement(assetId, pos);
+            Guid trackId = track?.Id ?? HitTestTrackId(pos.Y);
+            InvalidateVisual();
+            AssetDropped?.Invoke(assetId, trackId, startTime);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Data.Get("NinjaVideo.CachedPath") is string cachedPath && !string.IsNullOrWhiteSpace(cachedPath))
+        {
+            var pos = e.GetPosition(this);
+            var kindStr = e.Data.Get("NinjaVideo.CachedKind") as string;
+            var cachedKind = Enum.TryParse<MediaKind>(kindStr, out var parsedKind) ? parsedKind : MediaKind.Video;
+            var cachedName = (e.Data.Get("NinjaVideo.CachedName") as string) ?? Path.GetFileName(cachedPath);
+            var (track, startTime, _, _, _, _) = ResolveCachedPathDropPlacement(cachedName, cachedKind, pos);
+            Guid trackId = track?.Id ?? HitTestTrackId(pos.Y);
+            InvalidateVisual();
+            CachedPathDropped?.Invoke(cachedPath, trackId, startTime);
             e.Handled = true;
             return;
         }
@@ -1063,13 +1109,14 @@ public sealed class TimelineControl : Control
                 double w = x1 - x0;
                 double edgeZone = Math.Min(6.0, Math.Max(2.5, w * 0.2));
 
-                if (w >= 40.0 && pos.Y <= curY + 18.0)
+                if (w >= 32.0 && pos.Y <= curY + 20.0)
                 {
-                    double fadeInX = x0 + Math.Min(w * 0.45, c.FadeIn.Seconds * pps);
-                    double fadeOutX = x1 - Math.Min(w * 0.45, c.FadeOut.Seconds * pps);
-                    if ((c.FadeIn > TimeCode.Zero || SelectedClipId == c.Id) && Math.Abs(pos.X - fadeInX) <= 6.0 && pos.X >= x0 + 2.0)
+                    bool showHandles = SelectedClipId == c.Id || _hoverClipId == c.Id;
+                    double fadeInHandleX = Math.Max(x0 + 6.0, x0 + Math.Min(w * 0.45, c.FadeIn.Seconds * pps));
+                    double fadeOutHandleX = Math.Min(x1 - 6.0, x1 - Math.Min(w * 0.45, c.FadeOut.Seconds * pps));
+                    if ((c.FadeIn > TimeCode.Zero || showHandles) && Math.Abs(pos.X - fadeInHandleX) <= 7.0 && pos.X >= x0 + 2.0)
                         return HitKind.ClipFadeL;
-                    if ((c.FadeOut > TimeCode.Zero || SelectedClipId == c.Id) && Math.Abs(pos.X - fadeOutX) <= 6.0 && pos.X <= x1 - 2.0)
+                    if ((c.FadeOut > TimeCode.Zero || showHandles) && Math.Abs(pos.X - fadeOutHandleX) <= 7.0 && pos.X <= x1 - 2.0)
                         return HitKind.ClipFadeR;
                 }
 
@@ -1095,6 +1142,120 @@ public sealed class TimelineControl : Control
             curY += track.HeightPx;
         }
         return Document.Tracks.FirstOrDefault()?.Id ?? Guid.Empty;
+    }
+
+    private void ClearAssetDropPreview()
+    {
+        _dropAssetTrackId = null;
+        _dropAssetTime = null;
+        _dropAssetDuration = TimeCode.Zero;
+        _dropAssetLabel = null;
+        _dropAssetBlocked = false;
+        _snapGuideTime = null;
+    }
+
+    private void SetAssetDropPreview(
+        Track? track,
+        TimeCode startTime,
+        TimeCode duration,
+        string label,
+        bool blocked,
+        TimeCode? snapGuide)
+    {
+        _dropAssetTrackId = track?.Id;
+        _dropAssetTime = startTime;
+        _dropAssetDuration = duration;
+        _dropAssetLabel = label;
+        _dropAssetBlocked = blocked;
+        _snapGuideTime = snapGuide;
+        _dropCutTrackId = null;
+        _dropCutTime = null;
+    }
+
+    private (Track? TargetTrack, TimeCode StartTime, TimeCode Duration, string Label, bool Blocked, TimeCode? SnapGuide) ResolveAssetDropPlacement(Guid assetId, Point pos)
+    {
+        _assetsById.TryGetValue(assetId, out var asset);
+        var fps = Document.Settings.Fps;
+        var duration = asset?.Kind == MediaKind.Image
+            ? TimeCode.FromSeconds(4.0).QuantizeToFrameGrid(fps)
+            : (asset?.Duration.QuantizeFloor(fps) ?? TimeCode.FromSeconds(2.0).QuantizeToFrameGrid(fps));
+        if (duration <= TimeCode.Zero)
+            duration = TimeCode.FromFrames(1, fps);
+
+        bool assetUnready = asset is null || asset.State is AssetState.Probing or AssetState.Quarantined;
+        string baseLabel = asset is null ? "Media" : Path.GetFileName(asset.OriginalPath);
+        return ResolveTrackAndSnappedDrop(asset?.Kind ?? MediaKind.Video, duration, pos, baseLabel, assetUnready);
+    }
+
+    private (Track? TargetTrack, TimeCode StartTime, TimeCode Duration, string Label, bool Blocked, TimeCode? SnapGuide) ResolveCachedPathDropPlacement(
+        string cachedName,
+        MediaKind kind,
+        Point pos)
+    {
+        var fps = Document.Settings.Fps;
+        var duration = TimeCode.FromSeconds(4.0).QuantizeToFrameGrid(fps);
+        if (duration <= TimeCode.Zero)
+            duration = TimeCode.FromFrames(1, fps);
+        return ResolveTrackAndSnappedDrop(kind, duration, pos, cachedName, assetUnready: false);
+    }
+
+    private (Track? TargetTrack, TimeCode StartTime, TimeCode Duration, string Label, bool Blocked, TimeCode? SnapGuide) ResolveTrackAndSnappedDrop(
+        MediaKind kind,
+        TimeCode duration,
+        Point pos,
+        string baseLabel,
+        bool assetUnready)
+    {
+        var hitTrack = FindTrackAtY(pos.Y);
+
+        Track? targetTrack;
+        if (kind == MediaKind.Audio)
+        {
+            targetTrack = hitTrack is { Kind: TrackKind.Audio }
+                ? hitTrack
+                : Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio && !t.Locked)
+                    ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Audio);
+        }
+        else
+        {
+            targetTrack = hitTrack is { Kind: TrackKind.Video }
+                ? hitTrack
+                : Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video && !t.Locked)
+                    ?? Document.Tracks.FirstOrDefault(t => t.Kind == TrackKind.Video);
+        }
+
+        bool blocked = assetUnready || targetTrack is null || targetTrack.Locked;
+
+        var desiredStart = TimeCode.Max(TimeCode.Zero, XToQuantizedTime(pos.X));
+        TimeCode? snapGuide = null;
+        if (IsSnapEnabled && !blocked)
+        {
+            var candidates = CollectSnapCandidates(Guid.Empty, null);
+            var threshold = TimeCode.FromSeconds(10.0 / Math.Max(1.0, PixelsPerSecond));
+            var snapStart = TimelineSnapping.Snap(desiredStart, candidates, threshold);
+            var desiredEnd = desiredStart + duration;
+            var snapEnd = TimelineSnapping.Snap(desiredEnd, candidates, threshold);
+
+            long distStart = snapStart.DidSnap ? Math.Abs(snapStart.SnappedTime.Flicks - desiredStart.Flicks) : long.MaxValue;
+            long distEnd = snapEnd.DidSnap ? Math.Abs(snapEnd.SnappedTime.Flicks - desiredEnd.Flicks) : long.MaxValue;
+
+            if (distStart <= distEnd && snapStart.DidSnap)
+            {
+                desiredStart = snapStart.SnappedTime;
+                snapGuide = snapStart.MatchedCandidate;
+            }
+            else if (snapEnd.DidSnap)
+            {
+                desiredStart = TimeCode.Max(TimeCode.Zero, snapEnd.SnappedTime - duration);
+                snapGuide = snapEnd.MatchedCandidate;
+            }
+        }
+
+        string label = targetTrack?.Locked == true
+            ? $"{baseLabel} (Track locked)"
+            : baseLabel;
+
+        return (targetTrack, desiredStart, duration, label, blocked, snapGuide);
     }
 
     private Guid ResolveCompatibleTrackId(double y, MediaAsset? asset, Guid fallbackTrackId)
@@ -1394,6 +1555,34 @@ public sealed class TimelineControl : Control
             context.DrawText(hint, new Point(hx, hy));
         }
 
+        // Asset drag-over ghost placement preview (works even on an empty timeline)
+        if (_dropAssetTrackId is { } dropAssetTrk && _dropAssetTime is { } dropAssetT &&
+            trackRects.TryGetValue(dropAssetTrk, out var dropAssetLane))
+        {
+            using (context.PushClip(lanesViewport))
+            {
+                double x0 = TimeToX(dropAssetT);
+                double x1 = TimeToX(dropAssetT + _dropAssetDuration);
+                double vx0 = Math.Max(0, x0);
+                double vx1 = Math.Min(width, x1);
+                if (vx1 > vx0)
+                {
+                    var ghostRect = new Rect(vx0, dropAssetLane.Y + 3, Math.Max(6.0, vx1 - vx0), Math.Max(10.0, dropAssetLane.Height - 6));
+                    context.FillRectangle(_dropAssetBlocked ? DropLockedFillBrush : DropPreviewFillBrush, ghostRect, 4.0f);
+                    context.DrawRectangle(_dropAssetBlocked ? DropLockedPen : DropPreviewPen, ghostRect, 4.0f);
+
+                    if (!string.IsNullOrEmpty(_dropAssetLabel) && ghostRect.Width > 36)
+                    {
+                        var ft = GetCachedText(_dropAssetLabel, UiTypeface, 11, ClipLabelBrush);
+                        using (context.PushClip(ghostRect))
+                        {
+                            context.DrawText(ft, new Point(ghostRect.X + 6, ghostRect.Y + 4));
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. In/Out export range overlay & brackets
         var inPt = InPoint;
         var outPt = OutPoint;
@@ -1520,7 +1709,7 @@ public sealed class TimelineControl : Control
             }
         }
 
-        // Fade triangles (unit triangles scaled & translated with zero allocation)
+        // Fade triangles + crisp curve lines
         if (clip.FadeIn > TimeCode.Zero)
         {
             double fw = Math.Min((rawX1 - rawX0) * 0.5, clip.FadeIn.Seconds * pps);
@@ -1531,6 +1720,7 @@ public sealed class TimelineControl : Control
                 {
                     context.DrawGeometry(FadeShadeBrush, null, FadeInUnitTriangle);
                 }
+                context.DrawLine(FadeCurvePen, new Point(rawX0, clipRect.Bottom), new Point(rawX0 + fw, clipRect.Y));
             }
         }
 
@@ -1544,6 +1734,7 @@ public sealed class TimelineControl : Control
                 {
                     context.DrawGeometry(FadeShadeBrush, null, FadeOutUnitTriangle);
                 }
+                context.DrawLine(FadeCurvePen, new Point(rawX1 - fw, clipRect.Y), new Point(rawX1, clipRect.Bottom));
             }
         }
 
@@ -1555,24 +1746,46 @@ public sealed class TimelineControl : Control
             context.DrawText(GetCachedText(label, UiTypeface, 10, ClipLabelBrush), new Point(clipRect.X + 4, clipRect.Y + 2));
         }
 
+        double badgeRight = clipRect.Right - 4;
         if (clip.MuteSourceAudio && clipRect.Width >= 76.0)
         {
             var badge = GetCachedText("MUTED", UiTypeface, 9, BadgeTextBrush);
-            double bx = clipRect.Right - badge.Width - 8;
+            double bx = badgeRight - badge.Width - 4;
             if (bx > clipRect.X + 36)
             {
                 context.FillRectangle(BadgeBgBrush, new Rect(bx - 3, clipRect.Y + 2, badge.Width + 6, 12), 2);
                 context.DrawText(badge, new Point(bx, clipRect.Y + 2));
+                badgeRight = bx - 6;
             }
         }
 
-        // Fade handle dots when selected
-        if (SelectedClipId == clip.Id && (rawX1 - rawX0) >= 40.0)
+        if (Math.Abs(clip.EffectiveSpeed - 1.0) >= 1e-3 && clipRect.Width >= 60.0)
         {
-            double fInX = rawX0 + Math.Min((rawX1 - rawX0) * 0.45, clip.FadeIn.Seconds * pps);
-            double fOutX = rawX1 - Math.Min((rawX1 - rawX0) * 0.45, clip.FadeOut.Seconds * pps);
-            context.DrawEllipse(SelectionHandleBrush, null, new Point(Math.Max(rawX0 + 4, fInX), clipRect.Y + 6), 3.5, 3.5);
-            context.DrawEllipse(SelectionHandleBrush, null, new Point(Math.Min(rawX1 - 4, fOutX), clipRect.Y + 6), 3.5, 3.5);
+            double spd = clip.EffectiveSpeed;
+            string spdLabel = spd >= 10.0 ? $"{spd:0.#}×" : $"{spd:0.##}×";
+            var spdBadge = GetCachedText(spdLabel, UiTypeface, 9, BadgeTextBrush);
+            double bx = badgeRight - spdBadge.Width - 4;
+            if (bx > clipRect.X + 36)
+            {
+                context.FillRectangle(BadgeBgBrush, new Rect(bx - 3, clipRect.Y + 2, spdBadge.Width + 6, 12), 2);
+                context.DrawText(spdBadge, new Point(bx, clipRect.Y + 2));
+            }
+        }
+
+        // Fade handle dots when selected or hovered (exact match to HitTest handle centers)
+        if ((SelectedClipId == clip.Id || _hoverClipId == clip.Id || clip.FadeIn > TimeCode.Zero || clip.FadeOut > TimeCode.Zero)
+            && (rawX1 - rawX0) >= 32.0)
+        {
+            if (SelectedClipId == clip.Id || _hoverClipId == clip.Id || clip.FadeIn > TimeCode.Zero)
+            {
+                double fInX = Math.Max(rawX0 + 6.0, rawX0 + Math.Min((rawX1 - rawX0) * 0.45, clip.FadeIn.Seconds * pps));
+                context.DrawEllipse(SelectionHandleBrush, null, new Point(fInX, clipRect.Y + 8), 4.0, 4.0);
+            }
+            if (SelectedClipId == clip.Id || _hoverClipId == clip.Id || clip.FadeOut > TimeCode.Zero)
+            {
+                double fOutX = Math.Min(rawX1 - 6.0, rawX1 - Math.Min((rawX1 - rawX0) * 0.45, clip.FadeOut.Seconds * pps));
+                context.DrawEllipse(SelectionHandleBrush, null, new Point(fOutX, clipRect.Y + 8), 4.0, 4.0);
+            }
         }
     }
 

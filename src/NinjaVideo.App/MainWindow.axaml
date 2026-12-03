@@ -92,39 +92,119 @@
       <Grid Grid.Row="0" ColumnDefinitions="260,*,Auto">
 
         <!-- Media Bin -->
-        <Border Grid.Column="0" Classes="panel" BorderThickness="0,0,1,0" Padding="10">
+        <Border Grid.Column="0" Classes="panel" BorderThickness="0,0,1,0" Padding="8">
           <Grid RowDefinitions="Auto,Auto,*">
-            <DockPanel Grid.Row="0" Margin="0,0,0,8">
-              <Button DockPanel.Dock="Right" Content="+" Click="OnImportClick" Classes="toolbar" Padding="8,3" ToolTip.Tip="Import media (Ctrl+I)" />
+            <DockPanel Grid.Row="0" Margin="0,0,0,6">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3">
+                <ToggleButton Content="Tiles"
+                              IsChecked="{Binding IsBinThumbnailView, Mode=OneWay}"
+                              Click="OnBinTilesViewClick"
+                              Classes="toolbar"
+                              Padding="5,3"
+                              FontSize="10"
+                              ToolTip.Tip="Thumbnail preview view" />
+                <ToggleButton Content="List"
+                              IsChecked="{Binding IsBinDetailsView, Mode=OneWay}"
+                              Click="OnBinDetailsViewClick"
+                              Classes="toolbar"
+                              Padding="5,3"
+                              FontSize="10"
+                              ToolTip.Tip="Compact list-details view" />
+                <ToggleButton Content="Cache"
+                              IsChecked="{Binding IsBinCacheView, Mode=OneWay}"
+                              Click="OnBinCacheViewClick"
+                              Classes="toolbar"
+                              Padding="5,3"
+                              FontSize="10"
+                              ToolTip.Tip="Browse and clear cached media files" />
+                <Button Content="+" Click="OnImportClick" Classes="toolbar" Padding="7,3" ToolTip.Tip="Import media (Ctrl+I)" />
+              </StackPanel>
               <TextBlock Text="MEDIA BIN" FontSize="11" FontWeight="SemiBold" Foreground="#8C96A8" VerticalAlignment="Center" />
             </DockPanel>
 
-            <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
-              <TextBox Grid.Column="0"
-                       Text="{Binding BinSearchText}"
-                       Watermark="Search media..."
-                       Margin="0,0,6,0" />
-              <ComboBox Grid.Column="1"
-                        ItemsSource="{Binding SortFields}"
-                        SelectedItem="{Binding SelectedSortField}"
-                        Width="86"
-                        FontSize="11" />
-            </Grid>
+            <StackPanel Grid.Row="1" Spacing="5" Margin="0,0,0,6">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBox Grid.Column="0"
+                         Text="{Binding BinSearchText}"
+                         Watermark="Search media..." />
+                <ComboBox Grid.Column="1"
+                          IsVisible="{Binding IsBinMediaView}"
+                          ItemsSource="{Binding SortFields}"
+                          SelectedItem="{Binding SelectedSortField}"
+                          Width="80"
+                          FontSize="11"
+                          Margin="6,0,0,0" />
+              </Grid>
 
-            <!-- Empty state -->
+              <!-- Filter & Import Mode chip row for Tiles / List views -->
+              <DockPanel IsVisible="{Binding IsBinMediaView}" LastChildFill="True">
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="3">
+                  <ToggleButton Content="Cached"
+                                IsChecked="{Binding FilterCachedOnly}"
+                                Classes="toolbar"
+                                Padding="5,2"
+                                FontSize="10"
+                                ToolTip.Tip="Show only media files with cached data on disk" />
+                  <ToggleButton Content="Direct"
+                                IsChecked="{Binding IsDirectMode}"
+                                Classes="toolbar"
+                                Padding="5,2"
+                                FontSize="10"
+                                ToolTip.Tip="Direct Mode — Skip video proxy transcoding on new imports and preview directly from source file" />
+                  <ToggleButton Content="Audio"
+                                IsChecked="{Binding AutoExtractAudio}"
+                                Classes="toolbar"
+                                Padding="5,2"
+                                FontSize="10"
+                                ToolTip.Tip="Extract Audio — Automatically extract PCM audio &amp; waveform on new imports (uncheck for zero-cache quick trim)" />
+                </StackPanel>
+                <TextBlock Text="{Binding CacheUsageText, StringFormat='Disk: {0}'}"
+                           FontSize="10"
+                           FontFamily="Consolas, Menlo, monospace"
+                           Foreground="#7E8899"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center" />
+              </DockPanel>
+
+              <!-- Actions row for Cache tab -->
+              <DockPanel IsVisible="{Binding IsBinCacheView}" LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                  <Button Content="Refresh"
+                          Click="OnRefreshCacheListClick"
+                          Classes="toolbar"
+                          Padding="6,2"
+                          FontSize="10"
+                          ToolTip.Tip="Rescan disk caches" />
+                  <Button Content="Clear Unused"
+                          Click="OnClearUnusedCachesClick"
+                          IsEnabled="{Binding HasUnusedCachedItems}"
+                          Classes="toolbar"
+                          Padding="6,2"
+                          FontSize="10"
+                          ToolTip.Tip="Delete caches not used in the current project" />
+                </StackPanel>
+                <TextBlock Text="{Binding CacheUsageText, StringFormat='Total: {0}'}"
+                           FontSize="10.5"
+                           FontFamily="Consolas, Menlo, monospace"
+                           Foreground="#9AA4B5"
+                           VerticalAlignment="Center" />
+              </DockPanel>
+            </StackPanel>
+
+            <!-- Empty state (Tiles / List) -->
             <Border Grid.Row="2"
-                    IsVisible="{Binding IsBinEmpty}"
+                    IsVisible="{Binding ShowBinEmptyState}"
                     Background="#171A20"
                     BorderBrush="#282D37"
                     BorderThickness="1"
                     CornerRadius="6"
                     Padding="14">
               <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
-                <TextBlock Text="No media imported"
+                <TextBlock Text="{Binding BinEmptyTitle}"
                            HorizontalAlignment="Center"
                            FontWeight="SemiBold"
                            Foreground="#AEB6C4" />
-                <TextBlock Text="Drop video, audio, or image files here or press Ctrl+I."
+                <TextBlock Text="{Binding BinEmptySubtitle}"
                            TextWrapping="Wrap"
                            TextAlignment="Center"
                            FontSize="12"
@@ -136,45 +216,271 @@
               </StackPanel>
             </Border>
 
-            <!-- Virtualized Media Bin List -->
+            <!-- Virtualized Media Bin List (Tiles / Compact List) -->
             <ListBox Grid.Row="2"
                      x:Name="MediaBinList"
-                     IsVisible="{Binding HasBinItems}"
+                     IsVisible="{Binding ShowMediaBinList}"
                      ItemsSource="{Binding MediaBinItems}"
                      Background="Transparent"
                      BorderThickness="0"
-                     DoubleTapped="OnMediaBinDoubleTapped"
-                     PointerPressed="OnMediaBinPointerPressed"
-                     PointerMoved="OnMediaBinPointerMoved">
+                     DoubleTapped="OnMediaBinDoubleTapped">
+              <ListBox.Styles>
+                <Style Selector="ListBoxItem">
+                  <Setter Property="Padding" Value="0" />
+                  <Setter Property="Margin" Value="0,0,0,2" />
+                  <Setter Property="MinHeight" Value="0" />
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                </Style>
+              </ListBox.Styles>
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="vm:MediaBinItemViewModel">
                   <Border Background="#171A20"
                           BorderBrush="#282D37"
                           BorderThickness="1"
-                          CornerRadius="5"
-                          Padding="6"
-                          Margin="0,0,0,4"
-                          ToolTip.Tip="{Binding ErrorTooltip}">
-                    <Grid ColumnDefinitions="64,*">
-                      <Border Grid.Column="0" Width="64" Height="38" Background="#0D0F13" CornerRadius="3" ClipToBounds="True" Margin="0,0,8,0">
-                        <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
-                      </Border>
-                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding FileName}"
-                                   FontSize="12"
-                                   FontWeight="SemiBold"
-                                   TextTrimming="CharacterEllipsis" />
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                          <TextBlock Text="{Binding DurationText}" FontFamily="Consolas, Menlo, monospace" FontSize="10" Foreground="#9AA4B5" />
-                          <TextBlock Text="{Binding DetailsText}" FontSize="10" Foreground="#6E7787" />
-                        </StackPanel>
-                        <Border Background="{Binding StatusColorHex}"
-                                CornerRadius="3"
-                                Padding="5,1"
-                                HorizontalAlignment="Left">
-                          <TextBlock Text="{Binding StatusText}" FontSize="10" Foreground="#F0F3F8" />
+                          CornerRadius="4"
+                          ToolTip.ShowDelay="300">
+                    <ToolTip.Tip>
+                      <StackPanel Spacing="6" MaxWidth="310">
+                        <Grid ColumnDefinitions="Auto,*">
+                          <Border Grid.Column="0"
+                                  Width="76" Height="44"
+                                  Background="#0D0F13"
+                                  CornerRadius="3"
+                                  ClipToBounds="True"
+                                  Margin="0,0,8,0"
+                                  IsVisible="{Binding HasThumbnail}">
+                            <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                          </Border>
+                          <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding FileName}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                              <Border Background="{Binding KindBadgeColorHex}" CornerRadius="3" Padding="5,1">
+                                <TextBlock Text="{Binding KindBadge}" FontSize="9" FontWeight="Bold" Foreground="#F0F3F8" />
+                              </Border>
+                              <Border Background="{Binding StatusColorHex}" CornerRadius="3" Padding="5,1">
+                                <TextBlock Text="{Binding StatusText}" FontSize="9" Foreground="#F0F3F8" />
+                              </Border>
+                              <Border IsVisible="{Binding IsCached}" Background="#1F4E5F" CornerRadius="3" Padding="5,1">
+                                <TextBlock Text="{Binding CacheChipText}" FontSize="9" Foreground="#D7F2FA" />
+                              </Border>
+                            </StackPanel>
+                          </StackPanel>
+                        </Grid>
+                        <Grid ColumnDefinitions="76,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
+                          <TextBlock Grid.Row="0" Grid.Column="0" Text="Type" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding KindDisplayName}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="1" Grid.Column="0" Text="Duration" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding DetailedDurationText}" FontSize="10" FontFamily="Consolas, Menlo, monospace" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="2" Grid.Column="0" Text="Resolution" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ResolutionText}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="3" Grid.Column="0" Text="Frame rate" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding FpsText}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="4" Grid.Column="0" Text="Audio" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding AudioText}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="5" Grid.Column="0" Text="Color / Size" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding ColorAndSizeText}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="6" Grid.Column="0" Text="Timeline" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="6" Grid.Column="1" Text="{Binding TimelineUseText}" FontSize="10" Foreground="#D7DCE6" />
+                          <TextBlock Grid.Row="7" Grid.Column="0" Text="Disk cache" FontSize="10" Foreground="#7E8899" />
+                          <TextBlock Grid.Row="7" Grid.Column="1" Text="{Binding CacheTooltipText}" FontSize="10" Foreground="#D7DCE6" TextWrapping="Wrap" />
+                        </Grid>
+                        <TextBlock Text="{Binding OriginalPath}" FontSize="9.5" Foreground="#6E7787" TextWrapping="Wrap" />
+                        <Border IsVisible="{Binding HasError}" Background="#4A1F25" CornerRadius="3" Padding="6,4">
+                          <TextBlock Text="{Binding ErrorTooltip}" FontSize="10" Foreground="#FFC7CF" TextWrapping="Wrap" />
                         </Border>
                       </StackPanel>
+                    </ToolTip.Tip>
+                    <Grid>
+                      <!-- Thumbnail preview view -->
+                      <Grid IsVisible="{Binding !IsDetailsView}" ColumnDefinitions="64,*,Auto" Margin="6">
+                        <Border Grid.Column="0" Width="64" Height="38" Background="#0D0F13" CornerRadius="3" ClipToBounds="True" Margin="0,0,8,0">
+                          <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                        </Border>
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding FileName}"
+                                     FontSize="12"
+                                     FontWeight="SemiBold"
+                                     TextTrimming="CharacterEllipsis" />
+                          <StackPanel Orientation="Horizontal" Spacing="6">
+                            <TextBlock Text="{Binding DurationText}" FontFamily="Consolas, Menlo, monospace" FontSize="10" Foreground="#9AA4B5" />
+                            <TextBlock Text="{Binding DetailsText}" FontSize="10" Foreground="#6E7787" />
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Spacing="4">
+                            <Border Background="{Binding StatusColorHex}"
+                                    CornerRadius="3"
+                                    Padding="5,1">
+                              <TextBlock Text="{Binding StatusText}" FontSize="10" Foreground="#F0F3F8" />
+                            </Border>
+                            <Border IsVisible="{Binding IsCached}"
+                                    Background="#1F4E5F"
+                                    CornerRadius="3"
+                                    Padding="5,1"
+                                    ToolTip.Tip="{Binding CacheTooltipText}">
+                              <TextBlock Text="{Binding CacheSizeText}" FontSize="10" Foreground="#D7F2FA" />
+                            </Border>
+                          </StackPanel>
+                        </StackPanel>
+                        <Button Grid.Column="2"
+                                Content="×"
+                                Click="OnMediaBinRemoveItemClick"
+                                VerticalAlignment="Top"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Padding="5,0"
+                                FontSize="13"
+                                Foreground="#7E8899"
+                                ToolTip.Tip="{Binding RemoveTooltip}" />
+                      </Grid>
+
+                      <!-- Compact list-details view -->
+                      <Grid IsVisible="{Binding IsDetailsView}" ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto" Margin="5,2">
+                        <Border Grid.Row="0" Grid.Column="0"
+                                Background="{Binding KindBadgeColorHex}"
+                                CornerRadius="3"
+                                Padding="4,0"
+                                Margin="0,0,5,0"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding KindBadge}" FontSize="8.5" FontWeight="Bold" Foreground="#F0F3F8" />
+                        </Border>
+                        <TextBlock Grid.Row="0" Grid.Column="1"
+                                   Text="{Binding FileName}"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Row="0" Grid.Column="2"
+                                Content="×"
+                                Click="OnMediaBinRemoveItemClick"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Padding="4,0"
+                                FontSize="12"
+                                Foreground="#7E8899"
+                                VerticalAlignment="Center"
+                                ToolTip.Tip="{Binding RemoveTooltip}" />
+                        <DockPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,1,0,0" LastChildFill="True">
+                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3" Margin="4,0,0,0" VerticalAlignment="Center">
+                            <Border IsVisible="{Binding IsCached}"
+                                    Background="#1F4E5F"
+                                    CornerRadius="2"
+                                    Padding="4,0"
+                                    ToolTip.Tip="{Binding CacheTooltipText}">
+                              <TextBlock Text="{Binding CacheSizeText}" FontSize="8.5" Foreground="#D7F2FA" />
+                            </Border>
+                            <Border Background="{Binding StatusColorHex}"
+                                    CornerRadius="2"
+                                    Padding="4,0">
+                              <TextBlock Text="{Binding StatusText}" FontSize="8.5" Foreground="#F0F3F8" />
+                            </Border>
+                          </StackPanel>
+                          <TextBlock Text="{Binding CompactDetailsLine}"
+                                     FontSize="9.5"
+                                     Foreground="#8C96A8"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                        </DockPanel>
+                      </Grid>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+
+            <!-- Cache Empty State -->
+            <Border Grid.Row="2"
+                    IsVisible="{Binding ShowCacheEmptyState}"
+                    Background="#171A20"
+                    BorderBrush="#282D37"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="14">
+              <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8">
+                <TextBlock Text="No cached media files"
+                           HorizontalAlignment="Center"
+                           FontWeight="SemiBold"
+                           Foreground="#AEB6C4" />
+                <TextBlock Text="Proxy, audio, waveform, and thumbnail caches created by NinjaVideo appear here."
+                           TextWrapping="Wrap"
+                           TextAlignment="Center"
+                           FontSize="11.5"
+                           Foreground="#6E7787" />
+              </StackPanel>
+            </Border>
+
+            <!-- Cached Media List -->
+            <ListBox Grid.Row="2"
+                     x:Name="MediaBinCacheList"
+                     IsVisible="{Binding ShowCacheList}"
+                     ItemsSource="{Binding CachedMediaItems}"
+                     Background="Transparent"
+                     BorderThickness="0"
+                     DoubleTapped="OnMediaBinCacheDoubleTapped">
+              <ListBox.Styles>
+                <Style Selector="ListBoxItem">
+                  <Setter Property="Padding" Value="0" />
+                  <Setter Property="Margin" Value="0,0,0,2" />
+                  <Setter Property="MinHeight" Value="0" />
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                </Style>
+              </ListBox.Styles>
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:CachedBinItemViewModel">
+                  <Border Background="#171A20"
+                          BorderBrush="#282D37"
+                          BorderThickness="1"
+                          CornerRadius="4"
+                          Padding="6,4"
+                          ToolTip.Tip="{Binding TooltipText}">
+                    <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+                      <Border Grid.Row="0" Grid.Column="0"
+                              Background="{Binding BadgeColorHex}"
+                              CornerRadius="3"
+                              Padding="4,0"
+                              Margin="0,0,5,0"
+                              VerticalAlignment="Center">
+                        <TextBlock Text="{Binding BadgeText}" FontSize="8.5" FontWeight="Bold" Foreground="#F0F3F8" />
+                      </Border>
+                      <TextBlock Grid.Row="0" Grid.Column="1"
+                                 Text="{Binding DisplayName}"
+                                 FontSize="11"
+                                 FontWeight="SemiBold"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <StackPanel Grid.Row="0" Grid.RowSpan="2" Grid.Column="2"
+                                  Orientation="Horizontal"
+                                  Spacing="3"
+                                  Margin="6,0,0,0"
+                                  VerticalAlignment="Center">
+                        <Button Content="+"
+                                Click="OnAddCachedItemClick"
+                                IsEnabled="{Binding CanAddToTimeline}"
+                                Classes="toolbar"
+                                Padding="6,2"
+                                FontSize="11"
+                                FontWeight="Bold"
+                                ToolTip.Tip="{Binding AddTooltip}" />
+                        <Button Content="Clear"
+                                Click="OnClearCachedItemClick"
+                                Classes="toolbar"
+                                Padding="6,2"
+                                FontSize="10"
+                                ToolTip.Tip="Delete disk cache for this media item" />
+                      </StackPanel>
+                      <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,2,0,0" LastChildFill="True">
+                        <Border DockPanel.Dock="Right"
+                                Background="{Binding StatusColorHex}"
+                                CornerRadius="2"
+                                Padding="4,0"
+                                Margin="4,0,0,0"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding StatusText}" FontSize="8.5" Foreground="#F0F3F8" />
+                        </Border>
+                        <TextBlock Text="{Binding DetailsLine}"
+                                   FontSize="9.5"
+                                   Foreground="#8C96A8"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </DockPanel>
                     </Grid>
                   </Border>
                 </DataTemplate>
@@ -194,6 +500,28 @@
                 <Image x:Name="PreviewImage"
                        Source="{Binding PreviewBitmap}"
                        Stretch="Uniform" />
+
+                <controls:PreviewTransformOverlay x:Name="PreviewOverlay"
+                                                  Document="{Binding Document}"
+                                                  SelectedClipId="{Binding SelectedClipId}"
+                                                  Playhead="{Binding Playhead}"
+                                                  IsPlaying="{Binding IsPlaying}"
+                                                  IsSnapEnabled="{Binding IsPreviewSnapEnabled}" />
+
+                <ToggleButton HorizontalAlignment="Left"
+                              VerticalAlignment="Top"
+                              Margin="10"
+                              IsChecked="{Binding IsPreviewSnapEnabled}"
+                              Classes="toolbar"
+                              Padding="7,3"
+                              FontSize="10.5"
+                              Background="#CC1E2128"
+                              ToolTip.Tip="Preview Border Snap — Snap clip edges and center to video borders while moving or scaling on preview (hold Alt to bypass, Ctrl to scale around center)">
+                  <StackPanel Orientation="Horizontal" Spacing="5">
+                    <PathIcon Width="12" Height="12" Data="M5,2 H9 V5 H5 Z M15,2 H19 V5 H15 Z M5,6.5 H9 V13 A3,3 0 0 0 15,13 V6.5 H19 V13 A7,7 0 0 1 5,13 Z" />
+                    <TextBlock Text="Snap" VerticalAlignment="Center" />
+                  </StackPanel>
+                </ToggleButton>
 
                 <StackPanel IsVisible="{Binding !HasTimelineClips}"
                             VerticalAlignment="Center"
@@ -334,7 +662,179 @@
                   </StackPanel>
                 </Border>
 
+                <!-- Transform & Fit/Fill Card (Video & Image clips on video tracks) -->
+                <Border IsVisible="{Binding HasSelectedVideoClip}" Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
+                  <StackPanel Spacing="8">
+                    <DockPanel>
+                      <Button DockPanel.Dock="Right"
+                              Content="Reset"
+                              Command="{Binding ResetSelectedClipTransformCommand}"
+                              IsEnabled="{Binding HasNonDefaultSelectedClipTransform}"
+                              Classes="toolbar"
+                              Padding="6,2"
+                              FontSize="10"
+                              ToolTip.Tip="Reset scale, position, rotation, opacity, and fit mode" />
+                      <TextBlock Text="TRANSFORM &amp; OPACITY" FontSize="10.5" FontWeight="SemiBold" Foreground="#AEB6C4" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <!-- Fit vs Fill / Crop -->
+                    <Grid ColumnDefinitions="*,4,*">
+                      <ToggleButton Grid.Column="0"
+                                    Content="Fit (Bars)"
+                                    IsChecked="{Binding IsSelectedClipFitMode, Mode=OneWay}"
+                                    Command="{Binding SetSelectedClipFillModeCommand}"
+                                    CommandParameter="false"
+                                    Classes="toolbar"
+                                    Padding="4,3"
+                                    FontSize="10.5"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    ToolTip.Tip="Fit entire clip inside frame with letterbox bars if aspect ratios differ" />
+                      <ToggleButton Grid.Column="2"
+                                    Content="Fill / Crop"
+                                    IsChecked="{Binding IsSelectedClipFillMode, Mode=OneWay}"
+                                    Command="{Binding SetSelectedClipFillModeCommand}"
+                                    CommandParameter="true"
+                                    Classes="toolbar"
+                                    Padding="4,3"
+                                    FontSize="10.5"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    ToolTip.Tip="Scale aspect-preservingly to fill frame completely (e.g. 9:16 clip on 16:9 timeline)" />
+                    </Grid>
+
+                    <!-- Scale -->
+                    <StackPanel Spacing="2">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipScaleText}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Scale" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <Slider x:Name="ClipScaleSlider" Minimum="10" Maximum="400" TickFrequency="1" Value="{Binding SelectedClipScalePercent}" />
+                    </StackPanel>
+
+                    <!-- Offset X & Y -->
+                    <StackPanel Spacing="2">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipOffsetX, StringFormat='{}{0:+0;-0;0} px'}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Position X" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <Slider x:Name="ClipOffsetXSlider" Minimum="{Binding TransformOffsetXRangeNeg}" Maximum="{Binding TransformOffsetXRange}" TickFrequency="1" Value="{Binding SelectedClipOffsetX}" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="2">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipOffsetY, StringFormat='{}{0:+0;-0;0} px'}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Position Y" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <Slider x:Name="ClipOffsetYSlider" Minimum="{Binding TransformOffsetYRangeNeg}" Maximum="{Binding TransformOffsetYRange}" TickFrequency="1" Value="{Binding SelectedClipOffsetY}" />
+                    </StackPanel>
+
+                    <!-- Rotation -->
+                    <StackPanel Spacing="3">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipRotationDegrees, StringFormat='{}{0:0}°'}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Rotation" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <Slider x:Name="ClipRotationSlider" Minimum="-180" Maximum="180" TickFrequency="1" Value="{Binding SelectedClipRotationDegrees}" />
+                      <Grid ColumnDefinitions="*,*,*">
+                        <Button Grid.Column="0" Content="-90°" Command="{Binding SetSelectedClipRotationPresetCommand}" CommandParameter="-90" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="0°" Command="{Binding SetSelectedClipRotationPresetCommand}" CommandParameter="0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="+90°" Command="{Binding SetSelectedClipRotationPresetCommand}" CommandParameter="90" Classes="toolbar" Padding="4,2" FontSize="10" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                    </StackPanel>
+
+                    <!-- Opacity -->
+                    <StackPanel Spacing="2">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipOpacityPercent, StringFormat='{}{0:0}%'}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Opacity" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <Slider x:Name="ClipOpacitySlider" Minimum="0" Maximum="100" TickFrequency="1" Value="{Binding SelectedClipOpacityPercent}" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Speed / Retime Card (Video & Audio clips) -->
+                <Border IsVisible="{Binding HasSelectedRetimeableClip}" Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
+                  <StackPanel Spacing="9">
+                    <DockPanel>
+                      <Button DockPanel.Dock="Right"
+                              Content="Reset"
+                              Command="{Binding ResetSelectedClipSpeedCommand}"
+                              IsEnabled="{Binding HasNonDefaultSelectedClipSpeed}"
+                              Classes="toolbar"
+                              Padding="6,2"
+                              FontSize="10"
+                              ToolTip.Tip="Reset speed to 1×" />
+                      <TextBlock Text="SPEED / RETIME" FontSize="10.5" FontWeight="SemiBold" Foreground="#AEB6C4" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <StackPanel Spacing="5">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipSpeedText}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Playback speed (0.02× – 100×)" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <NumericUpDown Minimum="0.02" Maximum="100" Increment="0.05" FormatString="0.##" Value="{Binding SelectedClipSpeed}" FontSize="12"
+                                     ToolTip.Tip="Type any custom speed multiplier from 0.02× (extreme slow-mo) to 100× (extreme timelapse)" />
+                      <Grid ColumnDefinitions="*,*,*,*" Margin="0,1,0,0">
+                        <Button Grid.Column="0" Content="0.05×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="0.05" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="0.1×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="0.1" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="0.25×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="0.25" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="3" Content="0.5×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="0.5" Classes="toolbar" Padding="4,2" FontSize="10" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                      <Grid ColumnDefinitions="*,*,*,*">
+                        <Button Grid.Column="0" Content="1×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="1.0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="2×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="2.0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="8×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="8.0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="3" Content="32×" Command="{Binding SetSelectedClipSpeedPresetCommand}" CommandParameter="32.0" Classes="toolbar" Padding="4,2" FontSize="10" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                      <TextBlock Text="Preview plays audio at 0.25×–4×; full FFmpeg atempo (0.02×–100×) applies on export."
+                                 FontSize="10" Foreground="#7A8496" TextWrapping="Wrap" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Fade In / Fade Out Card (Video opacity, Image overlay & Audio) -->
                 <Border Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
+                  <StackPanel Spacing="9">
+                    <TextBlock Text="FADE IN / FADE OUT" FontSize="10.5" FontWeight="SemiBold" Foreground="#AEB6C4" />
+
+                    <!-- Fade In -->
+                    <StackPanel Spacing="5">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipFadeInSecondsText}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Fade in (frames)" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <NumericUpDown Minimum="0" Maximum="900" Increment="1" FormatString="0" Value="{Binding SelectedClipFadeInFrames}" FontSize="12" />
+                      <Grid ColumnDefinitions="*,*,*,*" Margin="0,1,0,0">
+                        <Button Grid.Column="0" Content="Off" Command="{Binding ApplySelectedClipFadeInPresetCommand}" CommandParameter="0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="0.5s" Command="{Binding ApplySelectedClipFadeInPresetCommand}" CommandParameter="0.5" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="1.0s" Command="{Binding ApplySelectedClipFadeInPresetCommand}" CommandParameter="1.0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="3" Content="2.0s" Command="{Binding ApplySelectedClipFadeInPresetCommand}" CommandParameter="2.0" Classes="toolbar" Padding="4,2" FontSize="10" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                    </StackPanel>
+
+                    <Border Height="1" Background="#252932" />
+
+                    <!-- Fade Out -->
+                    <StackPanel Spacing="5">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding SelectedClipFadeOutSecondsText}" FontFamily="Consolas, Menlo, monospace" FontSize="11" Foreground="#C4CCD9" />
+                        <TextBlock Text="Fade out (frames)" FontSize="11" Foreground="#8C96A8" />
+                      </DockPanel>
+                      <NumericUpDown Minimum="0" Maximum="900" Increment="1" FormatString="0" Value="{Binding SelectedClipFadeOutFrames}" FontSize="12" />
+                      <Grid ColumnDefinitions="*,*,*,*" Margin="0,1,0,0">
+                        <Button Grid.Column="0" Content="Off" Command="{Binding ApplySelectedClipFadeOutPresetCommand}" CommandParameter="0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="0.5s" Command="{Binding ApplySelectedClipFadeOutPresetCommand}" CommandParameter="0.5" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="1.0s" Command="{Binding ApplySelectedClipFadeOutPresetCommand}" CommandParameter="1.0" Classes="toolbar" Padding="4,2" FontSize="10" Margin="0,0,3,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="3" Content="2.0s" Command="{Binding ApplySelectedClipFadeOutPresetCommand}" CommandParameter="2.0" Classes="toolbar" Padding="4,2" FontSize="10" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Audio Controls Card (Video & Audio clips) -->
+                <Border IsVisible="{Binding SelectedClipHasAudioControls}" Background="#171A20" BorderBrush="#282D37" BorderThickness="1" CornerRadius="6" Padding="10">
                   <StackPanel Spacing="10">
                     <StackPanel Spacing="4">
                       <DockPanel>
@@ -351,17 +851,6 @@
                               FontSize="11"
                               Padding="6,3" />
                     </StackPanel>
-
-                    <Grid ColumnDefinitions="*,10,*">
-                      <StackPanel Grid.Column="0" Spacing="4">
-                        <TextBlock Text="Fade in (frames)" FontSize="11" Foreground="#8C96A8" />
-                        <NumericUpDown Minimum="0" Maximum="900" Increment="1" FormatString="0" Value="{Binding SelectedClipFadeInFrames}" FontSize="12" />
-                      </StackPanel>
-                      <StackPanel Grid.Column="2" Spacing="4">
-                        <TextBlock Text="Fade out (frames)" FontSize="11" Foreground="#8C96A8" />
-                        <NumericUpDown Minimum="0" Maximum="900" Increment="1" FormatString="0" Value="{Binding SelectedClipFadeOutFrames}" FontSize="12" />
-                      </StackPanel>
-                    </Grid>
 
                     <CheckBox Content="Mute source audio" IsChecked="{Binding SelectedClipMuteSourceAudio}" FontSize="12" />
                   </StackPanel>
@@ -419,138 +908,277 @@
 
       <!-- Bottom Timeline Region -->
       <Border Grid.Row="2" Classes="panel" BorderThickness="0,1,0,0">
-        <Grid RowDefinitions="Auto,*">
-          <!-- Full-width Timeline & Fragment Toolbar -->
-          <Border Grid.Row="0" Background="#191C22" BorderBrush="#2C313C" BorderThickness="0,0,0,1" Padding="10,5">
-            <DockPanel LastChildFill="False">
-              <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="6">
-                <Button Content="Split" Command="{Binding SplitAtPlayheadCommand}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Split at playhead (S or Ctrl+K)" />
-                <Button Content="Detach Audio" Command="{Binding DetachAudioForSelectedCommand}" IsEnabled="{Binding CanDetachSelectedClipAudio}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Extract source audio to audio track" />
-                <Button Content="Duplicate" Command="{Binding DuplicateSelectedClipCommand}" IsEnabled="{Binding HasSelectedClip}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Duplicate selected clip (Ctrl+D)" />
-                <Button Content="Delete" Command="{Binding DeleteSelectedClipCommand}" IsEnabled="{Binding HasSelectedTimelineItem}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Delete selection (Del)" />
-                <Button Content="Ripple Delete" Command="{Binding RippleDeleteSelectedClipCommand}" IsEnabled="{Binding HasSelectedClip}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Ripple delete selected clip (Shift+Del)" />
-                <Border Width="1" Background="#343A46" Margin="4,2" />
-                <Border Background="#3D2B12"
-                        BorderBrush="#D9822B"
-                        BorderThickness="1"
-                        CornerRadius="4"
-                        Padding="8,4"
-                        Cursor="Hand"
-                        ToolTip.Tip="Drag onto a cut between adjacent clips to add CrossFade (or double-click a cut)"
-                        PointerPressed="OnTransitionChipPointerPressed"
-                        PointerMoved="OnTransitionChipPointerMoved">
-                  <TextBlock Text="T Transition" FontSize="11" FontWeight="SemiBold" Foreground="#FFD599" VerticalAlignment="Center" />
-                </Border>
-                <Border Width="1" Background="#343A46" Margin="4,2" />
-                <ToggleButton Content="Ripple" IsChecked="{Binding IsRippleMode}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Toggle ripple mode (R)" />
-                <ToggleButton Content="Snap" IsChecked="{Binding IsSnapEnabled}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Toggle snapping (hold Alt to bypass)" />
-                <Button Content="Mute Track" Command="{Binding MuteSelectedTrackCommand}" Classes="toolbar" Padding="9,4" ToolTip.Tip="Mute/unmute selected track (M)" />
-                <Border Width="1" Background="#343A46" Margin="4,2" />
-                <Button Content="I" Command="{Binding SetInPointCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Set export In point at playhead (I)" />
-                <Button Content="O" Command="{Binding SetOutPointCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Set export Out point at playhead (O)" />
-                <Button Content="Clear I/O" Command="{Binding ClearInOutPointsCommand}" IsEnabled="{Binding HasInOutRange}" Classes="toolbar" Padding="7,4" ToolTip.Tip="Clear In/Out points (Alt+X)" />
-              </StackPanel>
-
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
-                <Button Content="+ Video Track" Command="{Binding AddVideoTrackCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Add video track (max 4)" />
-                <Button Content="+ Audio Track" Command="{Binding AddAudioTrackCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Add audio track (max 4)" />
-                <Border Width="1" Background="#343A46" Margin="4,2" />
-                <Button Content="−" Command="{Binding ZoomOutCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Zoom out (-)" />
-                <Button Content="Fit" Command="{Binding ZoomFitCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Zoom to fit timeline (F)" />
-                <Button Content="+" Command="{Binding ZoomInCommand}" Classes="toolbar" Padding="8,4" ToolTip.Tip="Zoom in (+)" />
+        <Grid ColumnDefinitions="168,*,Auto" RowDefinitions="Auto,28,*">
+          <!-- Left Sidebar Header: TRACKS + V+ / A+ aligned across toolbar + ruler height -->
+          <Border Grid.Column="0"
+                  Grid.Row="0"
+                  Grid.RowSpan="2"
+                  Background="#191C22"
+                  BorderBrush="#2C313C"
+                  BorderThickness="0,0,1,1"
+                  Padding="10,0">
+            <DockPanel VerticalAlignment="Center" LastChildFill="False">
+              <TextBlock DockPanel.Dock="Left"
+                         Text="TRACKS"
+                         FontSize="10.5"
+                         FontWeight="SemiBold"
+                         Foreground="#8C96A8"
+                         VerticalAlignment="Center" />
+              <StackPanel DockPanel.Dock="Right"
+                          Orientation="Horizontal"
+                          Spacing="4"
+                          VerticalAlignment="Center">
+                <Button Content="V+"
+                        Command="{Binding AddVideoTrackCommand}"
+                        Classes="toolbar"
+                        Padding="7,3"
+                        FontSize="10.5"
+                        FontWeight="SemiBold"
+                        ToolTip.Tip="Add video track (max 4)" />
+                <Button Content="A+"
+                        Command="{Binding AddAudioTrackCommand}"
+                        Classes="toolbar"
+                        Padding="7,3"
+                        FontSize="10.5"
+                        FontWeight="SemiBold"
+                        ToolTip.Tip="Add audio track (max 4)" />
               </StackPanel>
             </DockPanel>
           </Border>
 
-          <!-- Track Headers + Canvas + Vertical Scrollbar -->
-          <Grid Grid.Row="1" ColumnDefinitions="168,*,Auto">
-            <!-- Track headers column -->
-            <Border Grid.Column="0" BorderBrush="#2C313C" BorderThickness="0,0,1,0" Background="#1A1D24">
-              <Grid RowDefinitions="28,*">
-                <Border Grid.Row="0" BorderBrush="#2C313C" BorderThickness="0,0,0,1" Padding="10,0">
-                  <TextBlock Text="TRACKS" FontSize="10" FontWeight="SemiBold" Foreground="#8C96A8" VerticalAlignment="Center" />
+          <!-- Track headers column -->
+          <Border Grid.Column="0"
+                  Grid.Row="2"
+                  BorderBrush="#2C313C"
+                  BorderThickness="0,0,1,0"
+                  Background="#1A1D24">
+            <ScrollViewer x:Name="TrackHeadersScroller"
+                          VerticalScrollBarVisibility="Hidden"
+                          HorizontalScrollBarVisibility="Disabled">
+              <ItemsControl ItemsSource="{Binding TrackHeaders}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TrackHeaderViewModel">
+                    <Grid Height="{Binding HeightPx}" RowDefinitions="*,5">
+                      <Border Grid.RowSpan="2" BorderBrush="#232732" BorderThickness="0,0,0,1" Padding="8,4">
+                        <DockPanel VerticalAlignment="Center">
+                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3">
+                            <ToggleButton Content="M"
+                                          IsChecked="{Binding IsMuted, Mode=OneWay}"
+                                          Command="{Binding ToggleMuteCommand}"
+                                          Padding="5,2"
+                                          FontSize="10"
+                                          Classes="toolbar"
+                                          ToolTip.Tip="Mute track (M)" />
+                            <ToggleButton Content="L"
+                                          IsChecked="{Binding IsLocked, Mode=OneWay}"
+                                          Command="{Binding ToggleLockCommand}"
+                                          Padding="5,2"
+                                          FontSize="10"
+                                          Classes="toolbar"
+                                          ToolTip.Tip="Lock track" />
+                            <Button Content="×"
+                                    IsVisible="{Binding CanRemove}"
+                                    Command="{Binding RemoveCommand}"
+                                    Padding="5,2"
+                                    FontSize="10"
+                                    Classes="toolbar"
+                                    ToolTip.Tip="Remove track" />
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Border Background="#282E3A" CornerRadius="3" Padding="5,1">
+                              <TextBlock Text="{Binding KindBadge}" FontSize="10" FontWeight="Bold" Foreground="#9FB2CE" />
+                            </Border>
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
+                          </StackPanel>
+                        </DockPanel>
+                      </Border>
+                      <Border Grid.Row="1"
+                              Background="Transparent"
+                              Cursor="SizeNorthSouth"
+                              ToolTip.Tip="Drag to resize track height"
+                              PointerPressed="OnTrackResizePointerPressed"
+                              PointerMoved="OnTrackResizePointerMoved"
+                              PointerReleased="OnTrackResizePointerReleased" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+          </Border>
+
+          <!-- Timeline Toolbar (aligned with timeline start) -->
+          <Border Grid.Column="1"
+                  Grid.ColumnSpan="2"
+                  Grid.Row="0"
+                  Background="#191C22"
+                  BorderBrush="#2C313C"
+                  BorderThickness="0,0,0,1"
+                  Padding="8,5">
+            <DockPanel LastChildFill="False">
+              <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="5">
+                <!-- Timeline Modes: Ripple, Snap -->
+                <ToggleButton IsChecked="{Binding IsRippleMode}"
+                              Classes="toolbar"
+                              MinWidth="32" Height="32" Padding="7,5"
+                              ToolTip.Tip="Ripple Mode — Shift downstream clips automatically when editing (R)">
+                  <PathIcon Width="18" Height="18" Data="M3,4 H8 V20 H3 Z M11,7 H16 V17 H11 Z M17,10.8 H20 V8.5 L23.5,12 L20,15.5 V13.2 H17 Z" />
+                </ToggleButton>
+                <ToggleButton IsChecked="{Binding IsSnapEnabled}"
+                              Classes="toolbar"
+                              MinWidth="32" Height="32" Padding="7,5"
+                              ToolTip.Tip="Magnetic Snap — Snap clips to playhead, grid, and clip edges (hold Alt to bypass)">
+                  <PathIcon Width="18" Height="18" Data="M5,2 H9 V5 H5 Z M15,2 H19 V5 H15 Z M5,6.5 H9 V13 A3,3 0 0 0 15,13 V6.5 H19 V13 A7,7 0 0 1 5,13 Z" />
+                </ToggleButton>
+
+                <Border Width="1" Background="#343A46" Margin="4,3" />
+
+                <!-- Export Range: In, Out, Clear -->
+                <Button Command="{Binding SetInPointCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Set In Point — Mark export range start at playhead (I)">
+                  <PathIcon Width="18" Height="18" Data="M5,3 H13 V5.8 H8 V18.2 H13 V21 H5 Z M13.5,9 L18.5,12 L13.5,15 V13.2 H10.5 V10.8 H13.5 Z" />
+                </Button>
+                <Button Command="{Binding SetOutPointCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Set Out Point — Mark export range end at playhead (O)">
+                  <PathIcon Width="18" Height="18" Data="M11,3 H19 V21 H11 V18.2 H16 V5.8 H11 Z M10.5,9 V10.8 H13.5 V13.2 H10.5 V15 L5.5,12 Z" />
+                </Button>
+                <Button Command="{Binding ClearInOutPointsCommand}"
+                        IsEnabled="{Binding HasInOutRange}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Clear In/Out Points — Remove export range markers (Alt+X)">
+                  <PathIcon Width="18" Height="18" Data="M3,4 H8 V6.5 H5.5 V17.5 H8 V20 H3 Z M16,4 H21 V20 H16 V17.5 H18.5 V6.5 H16 Z M9.2,8.5 L12,11.3 L14.8,8.5 L16.2,9.9 L13.4,12.7 L16.2,15.5 L14.8,16.9 L12,14.1 L9.2,16.9 L7.8,15.5 L10.6,12.7 L7.8,9.9 Z" />
+                </Button>
+
+                <Border Width="1" Background="#343A46" Margin="4,3" />
+
+                <!-- Clip & Track Actions: Split, Detach Audio, Mute, Duplicate, Delete, Ripple Delete -->
+                <Button Command="{Binding SplitAtPlayheadCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Split Clip — Cut clip at playhead position (S or Ctrl+K)">
+                  <PathIcon Width="18" Height="18" Data="M2,6 H9 V18 H2 Z M15,6 H22 V18 H15 Z M11,2 H13 V22 H11 Z" />
+                </Button>
+                <Button Command="{Binding DetachAudioForSelectedCommand}"
+                        IsEnabled="{Binding CanDetachSelectedClipAudio}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Detach Audio — Extract source audio from selected video clip onto an audio track">
+                  <PathIcon Width="18" Height="18" Data="M3,3 H21 V8.5 H3 Z M9.5,10 H14.5 L12,13 Z M4,15 H6.5 V21 H4 Z M8.5,13.5 H11 V22 H8.5 Z M13,15.5 H15.5 V20.5 H13 Z M17.5,14 H20 V21.5 H17.5 Z" />
+                </Button>
+                <Button Command="{Binding MuteSelectedTrackCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Mute Track — Toggle mute on the selected clip's track (M)">
+                  <PathIcon Width="18" Height="18" Data="M3,9 H7 L12,4 V20 L7,15 H3 Z M15,9 L17.5,11.5 L20,9 L21.5,10.5 L19,13 L21.5,15.5 L20,17 L17.5,14.5 L15,17 L13.5,15.5 L16,13 L13.5,10.5 Z" />
+                </Button>
+                <Button Command="{Binding DuplicateSelectedClipCommand}"
+                        IsEnabled="{Binding HasSelectedClip}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Duplicate Clip — Create a copy of the selected clip (Ctrl+D)">
+                  <PathIcon Width="18" Height="18" Data="M3,3 H15 V6 H6 V16 H3 Z M8,8 H20 V21 H8 Z" />
+                </Button>
+                <Button Command="{Binding DeleteSelectedClipCommand}"
+                        IsEnabled="{Binding HasSelectedTimelineItem}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Delete Selection — Remove selected clip or transition (Del)">
+                  <PathIcon Width="18" Height="18" Data="M8,3 H16 V4.5 H20 V6.5 H4 V4.5 H8 Z M6,8 H18 V10 H6 Z M6,18.5 H18 V21 H6 Z M6,8 H8.5 V21 H6 Z M10.8,8 H13.2 V21 H10.8 Z M15.5,8 H18 V21 H15.5 Z" />
+                </Button>
+                <Button Command="{Binding RippleDeleteSelectedClipCommand}"
+                        IsEnabled="{Binding HasSelectedClip}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Ripple Delete — Delete selected clip and close the gap (Shift+Del)">
+                  <PathIcon Width="18" Height="18" Data="M4,3 H9.5 V4.5 H12 V6 H1.5 V4.5 H4 Z M2.5,7.5 H11 V18.5 H2.5 Z M12.5,8 H14 V18 H12.5 Z M14.8,13 L18.8,9.2 V11.7 H22.5 V14.3 H18.8 V16.8 Z" />
+                </Button>
+
+                <Border Width="1" Background="#343A46" Margin="4,3" />
+
+                <!-- Fade In / Fade Out & Draggable Transition Chip -->
+                <ToggleButton IsChecked="{Binding HasSelectedClipFadeIn, Mode=OneWay}"
+                              Command="{Binding ToggleSelectedClipFadeInCommand}"
+                              IsEnabled="{Binding HasSelectedClip}"
+                              Classes="toolbar"
+                              MinWidth="32" Height="32" Padding="7,5"
+                              ToolTip.Tip="Fade In — Toggle 1.0 s video/audio fade-in on selected clip (or drag top-left clip handle)">
+                  <PathIcon Width="18" Height="18" Data="M3,19 L21,5 V19 Z" />
+                </ToggleButton>
+                <ToggleButton IsChecked="{Binding HasSelectedClipFadeOut, Mode=OneWay}"
+                              Command="{Binding ToggleSelectedClipFadeOutCommand}"
+                              IsEnabled="{Binding HasSelectedClip}"
+                              Classes="toolbar"
+                              MinWidth="32" Height="32" Padding="7,5"
+                              ToolTip.Tip="Fade Out — Toggle 1.0 s video/audio fade-out on selected clip (or drag top-right clip handle)">
+                  <PathIcon Width="18" Height="18" Data="M3,5 L21,19 H3 Z" />
+                </ToggleButton>
+                <Border Background="#3D2B12"
+                        BorderBrush="#D9822B"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        MinWidth="36" Height="32" Padding="9,5"
+                        Cursor="Hand"
+                        ToolTip.Tip="Transition (CrossFade) — Drag onto a cut between adjacent clips (or double-click a cut)"
+                        PointerPressed="OnTransitionChipPointerPressed"
+                        PointerMoved="OnTransitionChipPointerMoved">
+                  <PathIcon Width="18" Height="18" Foreground="#FFD599" Data="M2,5 L11.5,12 L2,19 Z M22,5 L12.5,12 L22,19 Z" />
                 </Border>
+              </StackPanel>
 
-                <ScrollViewer x:Name="TrackHeadersScroller"
-                              Grid.Row="1"
-                              VerticalScrollBarVisibility="Hidden"
-                              HorizontalScrollBarVisibility="Disabled">
-                  <ItemsControl ItemsSource="{Binding TrackHeaders}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="vm:TrackHeaderViewModel">
-                        <Grid Height="{Binding HeightPx}" RowDefinitions="*,5">
-                          <Border Grid.RowSpan="2" BorderBrush="#232732" BorderThickness="0,0,0,1" Padding="8,4">
-                            <DockPanel VerticalAlignment="Center">
-                              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3">
-                                <ToggleButton Content="M"
-                                              IsChecked="{Binding IsMuted, Mode=OneWay}"
-                                              Command="{Binding ToggleMuteCommand}"
-                                              Padding="5,2"
-                                              FontSize="10"
-                                              Classes="toolbar"
-                                              ToolTip.Tip="Mute track (M)" />
-                                <ToggleButton Content="L"
-                                              IsChecked="{Binding IsLocked, Mode=OneWay}"
-                                              Command="{Binding ToggleLockCommand}"
-                                              Padding="5,2"
-                                              FontSize="10"
-                                              Classes="toolbar"
-                                              ToolTip.Tip="Lock track" />
-                                <Button Content="×"
-                                        IsVisible="{Binding CanRemove}"
-                                        Command="{Binding RemoveCommand}"
-                                        Padding="5,2"
-                                        FontSize="10"
-                                        Classes="toolbar"
-                                        ToolTip.Tip="Remove track" />
-                              </StackPanel>
-                              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <Border Background="#282E3A" CornerRadius="3" Padding="5,1">
-                                  <TextBlock Text="{Binding KindBadge}" FontSize="10" FontWeight="Bold" Foreground="#9FB2CE" />
-                                </Border>
-                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
-                              </StackPanel>
-                            </DockPanel>
-                          </Border>
-                          <Border Grid.Row="1"
-                                  Background="Transparent"
-                                  Cursor="SizeNorthSouth"
-                                  ToolTip.Tip="Drag to resize track height"
-                                  PointerPressed="OnTrackResizePointerPressed"
-                                  PointerMoved="OnTrackResizePointerMoved"
-                                  PointerReleased="OnTrackResizePointerReleased" />
-                        </Grid>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </ScrollViewer>
-              </Grid>
-            </Border>
+              <!-- Zoom Controls (far right) -->
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="5">
+                <Button Command="{Binding ZoomOutCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Zoom Out — Decrease timeline zoom (-)">
+                  <PathIcon Width="18" Height="18" Data="M10,3 A7,7 0 1 0 10,17 A7,7 0 1 0 10,3 Z M10,5.2 A4.8,4.8 0 1 1 10,14.8 A4.8,4.8 0 1 1 10,5.2 Z M15,13.5 L21,19.5 L19.5,21 L13.5,15 Z M7,9.2 H13 V10.8 H7 Z" />
+                </Button>
+                <Button Command="{Binding ZoomFitCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Zoom to Fit — Fit full timeline into view (F)">
+                  <PathIcon Width="18" Height="18" Data="M3,3 H9 V5.5 H5.5 V9 H3 Z M15,3 H21 V9 H18.5 V5.5 H15 Z M3,15 H5.5 V18.5 H9 V21 H3 Z M18.5,15 H21 V21 H15 V18.5 H18.5 Z M7,10.5 H17 V13.5 H7 Z" />
+                </Button>
+                <Button Command="{Binding ZoomInCommand}"
+                        Classes="toolbar"
+                        MinWidth="32" Height="32" Padding="7,5"
+                        ToolTip.Tip="Zoom In — Increase timeline zoom (+)">
+                  <PathIcon Width="18" Height="18" Data="M10,3 A7,7 0 1 0 10,17 A7,7 0 1 0 10,3 Z M10,5.2 A4.8,4.8 0 1 1 10,14.8 A4.8,4.8 0 1 1 10,5.2 Z M15,13.5 L21,19.5 L19.5,21 L13.5,15 Z M7,9.2 H9.2 V7 H10.8 V9.2 H13 V10.8 H10.8 V13 H9.2 V10.8 H7 Z" />
+                </Button>
+              </StackPanel>
+            </DockPanel>
+          </Border>
 
-            <controls:TimelineControl Grid.Column="1"
-                                      x:Name="Timeline"
-                                      Document="{Binding Document}"
-                                      Playhead="{Binding Playhead}"
-                                      PixelsPerFrame="{Binding PixelsPerFrame}"
-                                      ScrollOffsetSeconds="{Binding ScrollOffsetSeconds}"
-                                      VerticalScrollOffset="{Binding TimelineVerticalOffset}"
-                                      SelectedClipId="{Binding SelectedClipId}"
-                                      SelectedTransitionId="{Binding SelectedTransitionId}"
-                                      InPoint="{Binding InPoint}"
-                                      OutPoint="{Binding OutPoint}"
-                                      IsSnapEnabled="{Binding IsSnapEnabled}"
-                                      IsRippleMode="{Binding IsRippleMode}"
-                                      MediaCache="{Binding TimelineMediaCache}" />
+          <!-- Timeline Canvas -->
+          <controls:TimelineControl Grid.Column="1"
+                                    Grid.Row="1"
+                                    Grid.RowSpan="2"
+                                    x:Name="Timeline"
+                                    Document="{Binding Document}"
+                                    Playhead="{Binding Playhead}"
+                                    PixelsPerFrame="{Binding PixelsPerFrame}"
+                                    ScrollOffsetSeconds="{Binding ScrollOffsetSeconds}"
+                                    VerticalScrollOffset="{Binding TimelineVerticalOffset}"
+                                    SelectedClipId="{Binding SelectedClipId}"
+                                    SelectedTransitionId="{Binding SelectedTransitionId}"
+                                    InPoint="{Binding InPoint}"
+                                    OutPoint="{Binding OutPoint}"
+                                    IsSnapEnabled="{Binding IsSnapEnabled}"
+                                    IsRippleMode="{Binding IsRippleMode}"
+                                    MediaCache="{Binding TimelineMediaCache}" />
 
-            <ScrollBar Grid.Column="2"
-                       Orientation="Vertical"
-                       Minimum="0"
-                       Maximum="{Binding MaxTimelineVerticalOffset}"
-                       Value="{Binding TimelineVerticalOffset, Mode=TwoWay}"
-                       ViewportSize="180"
-                       IsVisible="{Binding CanScrollTracksVertically}"
-                       Margin="0,28,0,0" />
-          </Grid>
+          <ScrollBar Grid.Column="2"
+                     Grid.Row="2"
+                     Orientation="Vertical"
+                     Minimum="0"
+                     Maximum="{Binding MaxTimelineVerticalOffset}"
+                     Value="{Binding TimelineVerticalOffset, Mode=TwoWay}"
+                     ViewportSize="180"
+                     IsVisible="{Binding CanScrollTracksVertically}" />
         </Grid>
       </Border>
     </Grid>

@@ -27,6 +27,7 @@ public sealed class ProjectSession : IDisposable
 
     public CommandStack Commands => _stack;
     public TimelineDocument Document => _stack.Document;
+    public TimelineDocument? TransactionBaseDocument => _stack.TransactionBaseDocument;
     public TimelineSnapshot PublishedSnapshot => _stack.PublishedSnapshot;
     public string? ProjectPath => _projectPath;
     public bool IsDirty => _isDirty;
