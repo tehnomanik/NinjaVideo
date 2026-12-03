@@ -110,18 +110,20 @@ fi
 
 if [[ "$PACKAGE_FORMAT" == "all" || "$PACKAGE_FORMAT" == "deb" || "$PACKAGE_FORMAT" == "rpm" ]]; then
   if command -v nfpm >/dev/null 2>&1; then
-    export NINJAVIDEO_VERSION="$VERSION"
-    export NINJAVIDEO_PUBLISH_DIR="$PUBLISH_DIR"
+    TMP_NFPM="$(mktemp /tmp/ninjavideo-nfpm-XXXXXX.yaml)"
+    sed -e "s|\${NINJAVIDEO_VERSION}|$VERSION|g" -e "s|\${NINJAVIDEO_PUBLISH_DIR}|$PUBLISH_DIR|g" \
+      "$REPO_ROOT/packaging/linux/nfpm.yaml" > "$TMP_NFPM"
     if [[ "$PACKAGE_FORMAT" == "all" || "$PACKAGE_FORMAT" == "deb" ]]; then
       DEB_PATH="$DIST_DIR/ninjavideo_${VERSION}_amd64.deb"
-      nfpm package -f "$REPO_ROOT/packaging/linux/nfpm.yaml" -p deb -t "$DEB_PATH"
+      nfpm package -f "$TMP_NFPM" -p deb -t "$DEB_PATH"
       echo "Created .deb: $DEB_PATH"
     fi
     if [[ "$PACKAGE_FORMAT" == "all" || "$PACKAGE_FORMAT" == "rpm" ]]; then
       RPM_PATH="$DIST_DIR/ninjavideo-${VERSION}-1.x86_64.rpm"
-      nfpm package -f "$REPO_ROOT/packaging/linux/nfpm.yaml" -p rpm -t "$RPM_PATH"
+      nfpm package -f "$TMP_NFPM" -p rpm -t "$RPM_PATH"
       echo "Created .rpm: $RPM_PATH"
     fi
+    rm -f "$TMP_NFPM"
   else
     echo "nfpm not found in PATH — skipped .deb / .rpm generation (tar.gz created). Install nfpm to build .deb and .rpm."
   fi
