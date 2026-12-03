@@ -748,6 +748,8 @@ public class CompositorContractTests : IDisposable
         for (int i = 0; i < 65; i++) // 65 * 30ms = 1.95s
         {
             await Task.Delay(30);
+            if (output.IsNullDevice)
+                output.PumpFrames(NinjaVideo.Audio.MiniaudioOutput.DefaultSampleRate * 30 / 1000, Span<float>.Empty);
             string h = "";
             controller.WithFrontBitmap(bmp => h = HashBitmap(bmp));
             if (!string.IsNullOrEmpty(h))
