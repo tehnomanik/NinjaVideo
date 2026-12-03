@@ -38,11 +38,11 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(BundleFfmpegCli)' == 'true' and ($(RuntimeIdentifier.StartsWith('win')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Windows')))) and Exists('..\..\tools\ffmpeg\win64\ffmpeg.exe')">
-    <Content Include="..\..\tools\ffmpeg\win64\ffmpeg.exe" Link="tools\ffmpeg\win64\ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\tools\ffmpeg\win64\ffprobe.exe" Link="tools\ffmpeg\win64\ffprobe.exe" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\tools\ffmpeg\win64\ffmpeg.exe" Link="tools\ffmpeg\win64\ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="..\..\tools\ffmpeg\win64\ffprobe.exe" Link="tools\ffmpeg\win64\ffprobe.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
   <ItemGroup Condition="'$(BundleFfmpegCli)' == 'true' and ($(RuntimeIdentifier.StartsWith('linux')) or ('$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('Linux')))) and Exists('..\..\tools\ffmpeg\linux64\ffmpeg')">
-    <Content Include="..\..\tools\ffmpeg\linux64\ffmpeg" Link="tools\ffmpeg\linux64\ffmpeg" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\tools\ffmpeg\linux64\ffprobe" Link="tools\ffmpeg\linux64\ffprobe" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\tools\ffmpeg\linux64\ffmpeg" Link="tools\ffmpeg\linux64\ffmpeg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="..\..\tools\ffmpeg\linux64\ffprobe" Link="tools\ffmpeg\linux64\ffprobe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 </Project>

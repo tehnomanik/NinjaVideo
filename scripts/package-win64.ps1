@@ -77,6 +77,17 @@ try {
     if (-not (Test-Path $exePath)) {
         throw "Published executable missing: $exePath"
     }
+    $audioDll = Join-Path $publishDir "tools\miniaudio\win64\ninjavideo_audio.dll"
+    if (-not (Test-Path $audioDll)) {
+        throw "Published native audio library missing: $audioDll"
+    }
+    if ($bundleCli) {
+        $ff = Join-Path $publishDir "tools\ffmpeg\win64\ffmpeg.exe"
+        $fp = Join-Path $publishDir "tools\ffmpeg\win64\ffprobe.exe"
+        if (-not (Test-Path $ff) -or -not (Test-Path $fp)) {
+            throw "Bundled ffmpeg.exe/ffprobe.exe missing from publish directory."
+        }
+    }
 
     Write-Host "Running smoke startup verification..." -ForegroundColor Cyan
     & $exePath --smoke-startup
