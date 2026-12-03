@@ -7,7 +7,7 @@ priority: "optional"
 maintainer: "NinjaVideo <noreply@local>"
 description: |
   NinjaVideo desktop timeline video editor.
-homepage: "https://github.com/mesmorato/NinjaVideo"
+homepage: "https://github.com/tehnomanik/NinjaVideo"
 
 contents:
   - src: "${NINJAVIDEO_PUBLISH_DIR}/"
